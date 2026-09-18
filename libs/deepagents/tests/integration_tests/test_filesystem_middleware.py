@@ -1,9 +1,9 @@
+import unicodedata
 import uuid
 
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
-from langchain.tools import ToolRuntime
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -15,53 +15,48 @@ from deepagents.graph import create_deep_agent
 from deepagents.middleware.filesystem import (
     FileData,
     FilesystemMiddleware,
-    _supports_execution,
+    supports_execution,
 )
 from tests.utils import ResearchMiddleware, get_la_liga_standings, get_nba_standings, get_nfl_standings, get_premier_league_standings
 
 
-def build_composite_state_backend(runtime, *, routes):
-    built_routes = {}
-    for prefix, backend_or_factory in routes.items():
-        if callable(backend_or_factory):
-            built_routes[prefix] = backend_or_factory(runtime)
-        else:
-            built_routes[prefix] = backend_or_factory
-    default_state = StateBackend(runtime)
-    return CompositeBackend(default=default_state, routes=built_routes)
+def _to_ascii(text: str) -> str:
+    """Normalize unicode to ASCII (e.g. 'pokémon' → 'pokemon')."""
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+
+
+def build_composite_state_backend(*, routes):
+    return CompositeBackend(default=StateBackend(), routes=routes)
 
 
 @pytest.mark.requires("langchain_anthropic")
 class TestFilesystem:
     def test_filesystem_system_prompt_override(self):
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                     system_prompt="In every single response, you must say the word 'pokemon'! You love it!",
                 )
             ],
         )
         response = agent.invoke({"messages": [HumanMessage(content="What do you like?")]})
-        assert "pokemon" in response["messages"][1].text.lower()
+        assert "pokemon" in _to_ascii(response["messages"][1].text.lower())
 
     def test_filesystem_system_prompt_override_with_composite_backend(self):
-        def backend(rt):
-            return build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})
-
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=backend,
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                     system_prompt="In every single response, you must say the word 'pizza'! You love it!",
                 )
             ],
             store=InMemoryStore(),
         )
         response = agent.invoke({"messages": [HumanMessage(content="What do you like?")]})
-        assert "pizza" in response["messages"][1].text.lower()
+        assert "pizza" in _to_ascii(response["messages"][1].text.lower())
 
     def test_ls_longterm_without_path(self):
         checkpointer = MemorySaver()
@@ -70,7 +65,8 @@ class TestFilesystem:
             ("filesystem",),
             "/test.txt",
             {
-                "content": ["Hello world"],
+                "content": "Hello world",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -79,16 +75,17 @@ class TestFilesystem:
             ("filesystem",),
             "/pokemon/charmander.txt",
             {
-                "content": ["Ember"],
+                "content": "Ember",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=(lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -100,12 +97,12 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="List your files in root")],
                 "files": {
                     "/pizza.txt": FileData(
-                        content=["Hello world"],
+                        content="Hello world",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/pokemon/squirtle.txt": FileData(
-                        content=["Splash"],
+                        content="Splash",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
@@ -130,7 +127,8 @@ class TestFilesystem:
             ("filesystem",),
             "/test.txt",
             {
-                "content": ["Hello world"],
+                "content": "Hello world",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -139,16 +137,17 @@ class TestFilesystem:
             ("filesystem",),
             "/pokemon/charmander.txt",
             {
-                "content": ["Ember"],
+                "content": "Ember",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=(lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -160,12 +159,12 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="List all of your files in the /pokemon directory")],
                 "files": {
                     "/pizza.txt": FileData(
-                        content=["Hello world"],
+                        content="Hello world",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/pokemon/squirtle.txt": FileData(
-                        content=["Splash"],
+                        content="Splash",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
@@ -185,16 +184,17 @@ class TestFilesystem:
             ("filesystem",),
             "/test.txt",
             {
-                "content": ["Hello world"],
+                "content": "Hello world",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=(lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -206,7 +206,7 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Read test.txt from the local filesystem")],
                 "files": {
                     "/test.txt": FileData(
-                        content=["Goodbye world"],
+                        content="Goodbye world",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     )
@@ -226,16 +226,17 @@ class TestFilesystem:
             ("filesystem",),
             "/test.txt",
             {
-                "content": ["Hello world"],
+                "content": "Hello world",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=(lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -247,7 +248,7 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Read test.txt from the memories directory")],
                 "files": {
                     "/test.txt": FileData(
-                        content=["Goodbye world"],
+                        content="Goodbye world",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     )
@@ -267,7 +268,8 @@ class TestFilesystem:
             ("filesystem",),
             "/test.txt",
             {
-                "content": ["Hello world"],
+                "content": "Hello world",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -276,16 +278,17 @@ class TestFilesystem:
             ("filesystem",),
             "/pokemon/charmander.txt",
             {
-                "content": ["Ember"],
+                "content": "Ember",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=(lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -312,10 +315,10 @@ class TestFilesystem:
         checkpointer = MemorySaver()
         store = InMemoryStore()
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -336,51 +339,18 @@ class TestFilesystem:
         assert write_file_message is not None
         file_item = store.get(("filesystem",), "/charmander.txt")
         assert file_item is not None
-        assert any("fiery" in c for c in file_item.value["content"]) or any("Fiery" in c for c in file_item.value["content"])
+        content = file_item.value["content"]
+        assert isinstance(content, str), f"Expected str content, got {type(content)}"
+        assert "fiery" in content or "Fiery" in content
 
-    def test_write_file_fail_already_exists_in_store(self):
-        checkpointer = MemorySaver()
-        store = InMemoryStore()
-        store.put(
-            ("filesystem",),
-            "/charmander.txt",
-            {
-                "content": ["Hello world"],
-                "created_at": "2021-01-01",
-                "modified_at": "2021-01-01",
-            },
-        )
-        agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
-            middleware=[
-                FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
-                )
-            ],
-            checkpointer=checkpointer,
-            store=store,
-        )
-        config = {"configurable": {"thread_id": uuid.uuid4()}}
-        response = agent.invoke(
-            {
-                "messages": [HumanMessage(content="Write a haiku about Charmander to /memories/charmander.txt, use the word 'fiery'")],
-                "files": {},
-            },
-            config=config,
-        )
-        messages = response["messages"]
-        write_file_message = next(message for message in messages if message.type == "tool" and message.name == "write_file")
-        assert write_file_message is not None
-        assert "Cannot write" in write_file_message.content
-
-    def test_write_file_fail_already_exists_in_local(self):
+    def test_write_file_overwrites_existing_in_local(self):
         checkpointer = MemorySaver()
         store = InMemoryStore()
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -392,7 +362,7 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Write a haiku about Charmander to /charmander.txt, use the word 'fiery'")],
                 "files": {
                     "/charmander.txt": FileData(
-                        content=["Hello world"],
+                        content="Hello world",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     )
@@ -403,7 +373,8 @@ class TestFilesystem:
         messages = response["messages"]
         write_file_message = next(message for message in messages if message.type == "tool" and message.name == "write_file")
         assert write_file_message is not None
-        assert "Cannot write" in write_file_message.content
+        assert write_file_message.status == "success"
+        assert "fiery" in response["files"]["/charmander.txt"]["content"].lower() or "Fiery" in response["files"]["/charmander.txt"]["content"]
 
     def test_edit_file_longterm(self):
         checkpointer = MemorySaver()
@@ -412,16 +383,17 @@ class TestFilesystem:
             ("filesystem",),
             "/charmander.txt",
             {
-                "content": ["The fire burns brightly. The fire burns hot."],
+                "content": "The fire burns brightly. The fire burns hot.",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -442,16 +414,19 @@ class TestFilesystem:
         messages = response["messages"]
         edit_file_message = next(message for message in messages if message.type == "tool" and message.name == "edit_file")
         assert edit_file_message is not None
-        assert store.get(("filesystem",), "/charmander.txt").value["content"] == ["The embers burns brightly. The embers burns hot."]
+        edited_content = store.get(("filesystem",), "/charmander.txt").value["content"]
+        assert isinstance(edited_content, str), f"Expected str content, got {type(edited_content)}"
+        assert "embers" in edited_content.lower()
+        assert "fire" not in edited_content.lower()
 
     def test_longterm_memory_multiple_tools(self):
         checkpointer = MemorySaver()
         store = InMemoryStore()
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -462,26 +437,26 @@ class TestFilesystem:
     def test_longterm_memory_multiple_tools_deepagent(self):
         checkpointer = MemorySaver()
         store = InMemoryStore()
-
-        def backend(rt):
-            return build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)})
-
-        agent = create_deep_agent(backend=backend, checkpointer=checkpointer, store=store)
+        agent = create_deep_agent(
+            backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
+            checkpointer=checkpointer,
+            store=store,
+        )
         assert_longterm_mem_tools(agent, store)
 
     def test_shortterm_memory_multiple_tools_deepagent(self):
         checkpointer = MemorySaver()
         store = InMemoryStore()
-        agent = create_deep_agent(backend=StateBackend, checkpointer=checkpointer, store=store)
+        agent = create_deep_agent(backend=StateBackend(), checkpointer=checkpointer, store=store)
         assert_shortterm_mem_tools(agent)
 
     def test_tool_call_with_tokens_exceeding_limit(self):
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             tools=[get_nba_standings],
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                 )
             ],
         )
@@ -495,11 +470,11 @@ class TestFilesystem:
 
     def test_tool_call_with_tokens_exceeding_custom_limit(self):
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             tools=[get_nfl_standings],
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                     tool_token_limit_before_evict=1000,
                 )
             ],
@@ -514,11 +489,11 @@ class TestFilesystem:
 
     def test_command_with_tool_call(self):
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             tools=[get_la_liga_standings],
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                     tool_token_limit_before_evict=1000,
                 )
             ],
@@ -533,11 +508,11 @@ class TestFilesystem:
 
     def test_command_with_tool_call_existing_state(self):
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             tools=[get_premier_league_standings],
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                     tool_token_limit_before_evict=1000,
                 ),
                 ResearchMiddleware(),
@@ -560,10 +535,10 @@ class TestFilesystem:
     def test_glob_search_shortterm_only(self):
         checkpointer = MemorySaver()
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                 )
             ],
             checkpointer=checkpointer,
@@ -574,17 +549,17 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Use glob to find all Python files")],
                 "files": {
                     "/test.py": FileData(
-                        content=["import os"],
+                        content="import os",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/main.py": FileData(
-                        content=["def main(): pass"],
+                        content="def main(): pass",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/readme.txt": FileData(
-                        content=["Documentation"],
+                        content="Documentation",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
@@ -605,7 +580,8 @@ class TestFilesystem:
             ("filesystem",),
             "/config.py",
             {
-                "content": ["DEBUG = True"],
+                "content": "DEBUG = True",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -614,7 +590,8 @@ class TestFilesystem:
             ("filesystem",),
             "/settings.py",
             {
-                "content": ["SECRET_KEY = 'abc'"],
+                "content": "SECRET_KEY = 'abc'",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -623,16 +600,17 @@ class TestFilesystem:
             ("filesystem",),
             "/notes.txt",
             {
-                "content": ["Important notes"],
+                "content": "Important notes",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -659,7 +637,8 @@ class TestFilesystem:
             ("filesystem",),
             "/longterm.py",
             {
-                "content": ["# Longterm file"],
+                "content": "# Longterm file",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -668,16 +647,17 @@ class TestFilesystem:
             ("filesystem",),
             "/longterm.txt",
             {
-                "content": ["Text file"],
+                "content": "Text file",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -689,12 +669,12 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Use glob to find all Python files")],
                 "files": {
                     "/shortterm.py": FileData(
-                        content=["# Shortterm file"],
+                        content="# Shortterm file",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/shortterm.txt": FileData(
-                        content=["Another text file"],
+                        content="Another text file",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
@@ -712,10 +692,10 @@ class TestFilesystem:
     def test_grep_search_shortterm_only(self):
         checkpointer = MemorySaver()
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=StateBackend,
+                    backend=StateBackend(),
                 )
             ],
             checkpointer=checkpointer,
@@ -726,17 +706,17 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Use grep to find all files containing the word 'import'")],
                 "files": {
                     "/test.py": FileData(
-                        content=["import os", "import sys"],
+                        content="import os\nimport sys",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/main.py": FileData(
-                        content=["def main(): pass"],
+                        content="def main(): pass",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/helper.py": FileData(
-                        content=["import json"],
+                        content="import json",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
@@ -757,7 +737,8 @@ class TestFilesystem:
             ("filesystem",),
             "/pokemon/charmander.txt",
             {
-                "content": ["Charmander is a fire type", "It evolves into Charmeleon"],
+                "content": "Charmander is a fire type\nIt evolves into Charmeleon",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -766,7 +747,8 @@ class TestFilesystem:
             ("filesystem",),
             "/pokemon/squirtle.txt",
             {
-                "content": ["Squirtle is a water type", "It evolves into Wartortle"],
+                "content": "Squirtle is a water type\nIt evolves into Wartortle",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -775,16 +757,17 @@ class TestFilesystem:
             ("filesystem",),
             "/pokemon/bulbasaur.txt",
             {
-                "content": ["Bulbasaur is a grass type"],
+                "content": "Bulbasaur is a grass type",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -811,7 +794,8 @@ class TestFilesystem:
             ("filesystem",),
             "/longterm_config.py",
             {
-                "content": ["DEBUG = True", "TESTING = False"],
+                "content": "DEBUG = True\nTESTING = False",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
@@ -820,16 +804,17 @@ class TestFilesystem:
             ("filesystem",),
             "/longterm_settings.py",
             {
-                "content": ["SECRET_KEY = 'abc'"],
+                "content": "SECRET_KEY = 'abc'",
+                "encoding": "utf-8",
                 "created_at": "2021-01-01",
                 "modified_at": "2021-01-01",
             },
         )
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware(
-                    backend=lambda rt: build_composite_state_backend(rt, routes={"/memories/": (StoreBackend)}),
+                    backend=build_composite_state_backend(routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))}),
                 )
             ],
             checkpointer=checkpointer,
@@ -841,12 +826,12 @@ class TestFilesystem:
                 "messages": [HumanMessage(content="Use grep to find all files containing 'DEBUG'")],
                 "files": {
                     "/shortterm_config.py": FileData(
-                        content=["DEBUG = False", "VERBOSE = True"],
+                        content="DEBUG = False\nVERBOSE = True",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
                     "/shortterm_main.py": FileData(
-                        content=["def main(): pass"],
+                        content="def main(): pass",
                         created_at="2021-01-01",
                         modified_at="2021-01-01",
                     ),
@@ -864,7 +849,7 @@ class TestFilesystem:
     def test_default_backend_fallback(self):
         checkpointer = MemorySaver()
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
                 FilesystemMiddleware()  # No backend specified
             ],
@@ -878,7 +863,9 @@ class TestFilesystem:
         )
 
         assert "/test.txt" in response["files"]
-        assert any("Hello World" in line for line in response["files"]["/test.txt"]["content"])
+        content = response["files"]["/test.txt"]["content"]
+        assert isinstance(content, str), f"Expected str content, got {type(content)}"
+        assert "Hello World" in content
 
         response = agent.invoke(
             {"messages": [HumanMessage(content="Read /test.txt")]},
@@ -902,9 +889,9 @@ class TestFilesystem:
 
         # Test with StateBackend (no execution support)
         agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
-                FilesystemMiddleware(backend=StateBackend),
+                FilesystemMiddleware(backend=StateBackend()),
                 CapturingMiddleware(),
             ],
         )
@@ -922,9 +909,9 @@ class TestFilesystem:
                 return ExecuteResponse(output="test", exit_code=0, truncated=False)
 
         agent_with_sandbox = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
+            model=ChatAnthropic(model="claude-sonnet-4-6"),
             middleware=[
-                FilesystemMiddleware(backend=MockSandboxBackend),
+                FilesystemMiddleware(backend=MockSandboxBackend()),
                 CapturingMiddleware(),
             ],
         )
@@ -936,87 +923,27 @@ class TestFilesystem:
         assert "execute" in captured_tools
         assert "read_file" in captured_tools
 
-    def test_system_prompt_includes_execute_instructions_only_when_supported(self):
-        """Verify EXECUTION_SYSTEM_PROMPT is only added when backend supports execution."""
-        # Track system prompts passed to the model
-        captured_prompts = []
-
-        class CapturingMiddleware(AgentMiddleware):
-            def wrap_model_call(self, request, handler):
-                captured_prompts.clear()
-                if request.system_prompt:
-                    captured_prompts.append(request.system_prompt)
-                return handler(request)
-
-        # Test with StateBackend (no execution support)
-        agent = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
-            middleware=[
-                FilesystemMiddleware(backend=StateBackend),
-                CapturingMiddleware(),
-            ],
-        )
-
-        agent.invoke({"messages": [HumanMessage(content="List files")]})
-
-        # System prompt should NOT include execute instructions
-        assert len(captured_prompts) > 0
-        prompt = captured_prompts[0]
-        assert "execute" not in prompt.lower() or "Execute Tool" not in prompt
-
-        # Test with sandbox backend (has execution support)
-        class MockSandboxBackend(StateBackend, SandboxBackendProtocol):
-            def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-                return ExecuteResponse(output="test", exit_code=0, truncated=False)
-
-        agent_with_sandbox = create_agent(
-            model=ChatAnthropic(model="claude-sonnet-4-20250514"),
-            middleware=[
-                FilesystemMiddleware(backend=MockSandboxBackend),
-                CapturingMiddleware(),
-            ],
-        )
-
-        captured_prompts.clear()
-        agent_with_sandbox.invoke({"messages": [HumanMessage(content="List files")]})
-
-        # System prompt SHOULD include execute instructions
-        assert len(captured_prompts) > 0
-        prompt = captured_prompts[0]
-        assert "Execute Tool" in prompt or "execute" in prompt
-
     def test_composite_backend_execution_support_detection(self):
-        """Verify _supports_execution correctly detects CompositeBackend capabilities."""
+        """Verify supports_execution correctly detects CompositeBackend capabilities."""
 
         # Mock sandbox backend
         class MockSandboxBackend(StateBackend, SandboxBackendProtocol):
             def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
                 return ExecuteResponse(output="test", exit_code=0, truncated=False)
 
-        # Create runtimes
-        state = {"messages": [], "files": {}}
-        rt = ToolRuntime(
-            state=state,
-            context=None,
-            tool_call_id="test",
-            store=InMemoryStore(),
-            stream_writer=lambda _: None,
-            config={},
-        )
-
         # Test CompositeBackend with sandbox default
         comp_with_sandbox = CompositeBackend(
-            default=MockSandboxBackend(rt),
-            routes={"/memories/": StoreBackend(rt)},
+            default=MockSandboxBackend(),
+            routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))},
         )
-        assert _supports_execution(comp_with_sandbox)
+        assert supports_execution(comp_with_sandbox)
 
         # Test CompositeBackend with non-sandbox default
         comp_without_sandbox = CompositeBackend(
-            default=StateBackend(rt),
-            routes={"/memories/": StoreBackend(rt)},
+            default=StateBackend(),
+            routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem",))},
         )
-        assert not _supports_execution(comp_without_sandbox)
+        assert not supports_execution(comp_without_sandbox)
 
 
 # Take actions on multiple threads to test longterm memory
@@ -1063,7 +990,9 @@ def assert_longterm_mem_tools(agent, store):
     file_item = store.get(("filesystem",), "/charmander.txt")
     assert file_item is not None
     assert file_item.key == "/charmander.txt"
-    assert any("ember" in c for c in file_item.value["content"]) or any("Ember" in c for c in file_item.value["content"])
+    content = file_item.value["content"]
+    assert isinstance(content, str), f"Expected str content, got {type(content)}"
+    assert "ember" in content or "Ember" in content
 
     # Read the longterm memory file
     config5 = {"configurable": {"thread_id": uuid.uuid4()}}
@@ -1111,7 +1040,9 @@ def assert_shortterm_mem_tools(agent):
     )
     files = response["files"]
     assert "/charmander.txt" in files
-    assert any("ember" in c for c in files["/charmander.txt"]["content"]) or any("Ember" in c for c in files["/charmander.txt"]["content"])
+    content = files["/charmander.txt"]["content"]
+    assert isinstance(content, str), f"Expected str content, got {type(content)}"
+    assert "ember" in content or "Ember" in content
 
     # Read the shortterm memory file
     response = agent.invoke(

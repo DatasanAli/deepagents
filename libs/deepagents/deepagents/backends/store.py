@@ -1,52 +1,45 @@
-"""StoreBackend: Adapter for LangGraph's BaseStore (persistent, cross-thread)."""
+"""`StoreBackend`: Adapter for LangGraph's BaseStore (persistent, cross-thread)."""
 
+import base64
 import re
-import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic
+from typing import TYPE_CHECKING, Any, cast
 
-from langgraph.config import get_config
-
-if TYPE_CHECKING:
-    from langchain.tools import ToolRuntime
-from langgraph.store.base import BaseStore, Item
-from langgraph.typing import ContextT, StateT
+from langgraph.config import get_store
+from langgraph.runtime import get_runtime
+from langgraph.store.base import BaseStore, Item, PutOp
 
 from deepagents.backends.protocol import (
     BackendProtocol,
+    DeleteResult,
     EditResult,
+    FileData,
     FileDownloadResponse,
     FileInfo,
     FileUploadResponse,
-    GrepMatch,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
     WriteResult,
 )
 from deepagents.backends.utils import (
+    InvalidGlobPatternError,
+    _get_backend_read_file_type,
     _glob_search_files,
     create_file_data,
     file_data_to_string,
-    format_read_response,
     grep_matches_from_files,
     perform_string_replacement,
+    slice_read_response,
     update_file_data,
 )
 
 if TYPE_CHECKING:
-    from langchain.tools import ToolRuntime
     from langgraph.runtime import Runtime
 
 
-@dataclass
-class BackendContext(Generic[StateT, ContextT]):
-    """Context passed to namespace factory functions."""
-
-    state: StateT
-    runtime: "Runtime[ContextT]"
-
-
-# Type alias for namespace factory functions
-NamespaceFactory = Callable[[BackendContext[Any, Any]], tuple[str, ...]]
+NamespaceFactory = Callable[["Runtime[Any]"], tuple[str, ...]]
 
 # Allowed characters in namespace components: alphanumeric, plus characters
 # common in user IDs (hyphen, underscore, dot, @, +, colon, tilde).
@@ -60,7 +53,7 @@ def _validate_namespace(namespace: tuple[str, ...]) -> tuple[str, ...]:
     alphanumeric (a-z, A-Z, 0-9), hyphen (-), underscore (_), dot (.),
     at sign (@), plus (+), colon (:), and tilde (~).
 
-    Characters like ``*``, ``?``, ``[``, ``]``, ``{``, ``}``, etc. are
+    Characters like `*`, `?`, `[`, `]`, `{`, `}`, etc. are
     rejected to prevent wildcard or glob injection in store lookups.
 
     Args:
@@ -100,145 +93,139 @@ class StoreBackend(BackendProtocol):
     Uses LangGraph's Store for persistent, cross-conversation storage.
     Files are organized via namespaces and persist across all threads.
 
-    The namespace can include an optional assistant_id for multi-agent isolation.
+    Files are scoped by the caller-supplied `namespace` factory (e.g. per-user
+    or per-assistant isolation).
     """
 
-    def __init__(self, runtime: "ToolRuntime", *, namespace: NamespaceFactory | None = None) -> None:
-        """Initialize StoreBackend with runtime.
+    def __init__(
+        self,
+        *,
+        namespace: NamespaceFactory,
+        store: BaseStore | None = None,
+    ) -> None:
+        r"""Initialize `StoreBackend`.
 
         Args:
-            runtime: The ToolRuntime instance providing store access and configuration.
-            namespace: Optional callable that takes a BackendContext and returns
-                a namespace tuple. This provides full flexibility for namespace resolution.
-                We forbid * which is a wild card for now.
-                If None, uses legacy assistant_id detection from metadata (deprecated).
-
-                .. note::
-                    This parameter will be **required** in version 0.5.0.
-
-                .. warning::
-                    This API is subject to change in a minor version.
+            namespace: Callable that receives a `Runtime` and returns a namespace
+                tuple for scoping store operations. Wildcards (`*`) are forbidden.
+            store: Optional `BaseStore` instance. When provided, this store
+                is used directly. When `None`, the store is obtained at call time
+                via `get_store()`, which requires a LangGraph graph execution
+                context.
 
         Example:
-                    namespace=lambda ctx: ("filesystem", ctx.runtime.context.user_id)
+            `namespace=lambda rt: (rt.server_info.user.identity, "filesystem")`
         """
-        self.runtime = runtime
+        self._store = store
         self._namespace = namespace
 
     def _get_store(self) -> BaseStore:
-        """Get the store instance.
+        """Return the store instance.
 
-        Returns:
-            BaseStore instance from the runtime.
-
-        Raises:
-            ValueError: If no store is available in the runtime.
+        Uses the store passed at init if available, otherwise falls back to
+        `get_store()` which reads from the LangGraph execution context.
         """
-        store = self.runtime.store
-        if store is None:
-            msg = "Store is required but not available in runtime"
-            raise ValueError(msg)
-        return store
+        if self._store is not None:
+            return self._store
+        try:
+            return get_store()
+        except (RuntimeError, KeyError):
+            msg = (
+                "StoreBackend must be used inside a LangGraph graph execution "
+                "(e.g. via create_deep_agent), or initialized with an explicit "
+                "store and namespace: StoreBackend(store=my_store, "
+                "namespace=lambda _rt: ('filesystem',))"
+            )
+            raise RuntimeError(msg) from None
 
     def _get_namespace(self) -> tuple[str, ...]:
         """Get the namespace for store operations.
 
-        If namespace was provided at init, calls it with a BackendContext.
-        Otherwise, uses legacy assistant_id detection from metadata (deprecated).
+        Resolves the `Runtime` from the graph execution context and passes it to
+        the namespace factory. When called outside a graph (e.g. direct backend
+        use), the runtime is unavailable and `None` is passed instead, so
+        factories that ignore their argument still work. A factory that reads
+        the runtime (e.g. `lambda rt: (rt.server_info.user.identity, ...)`)
+        raises a clear `RuntimeError` in that case rather than an opaque
+        `AttributeError` on `None`.
         """
-        if self._namespace is not None:
-            state = getattr(self.runtime, "state", None)
-            ctx = BackendContext(state=state, runtime=self.runtime)  # ty: ignore[invalid-argument-type]
-            return _validate_namespace(self._namespace(ctx))
-
-        return self._get_namespace_legacy()
-
-    def _get_namespace_legacy(self) -> tuple[str, ...]:
-        """Legacy namespace resolution: check metadata for assistant_id.
-
-        Preference order:
-        1) Use `self.runtime.config` if present (tests pass this explicitly).
-        2) Fallback to `langgraph.config.get_config()` if available.
-        3) Default to ("filesystem",).
-
-        If an assistant_id is available in the config metadata, return
-        (assistant_id, "filesystem") to provide per-assistant isolation.
-
-        .. deprecated::
-            Pass `namespace` to StoreBackend instead of relying on legacy detection.
-        """
-        warnings.warn(
-            "StoreBackend without explicit `namespace` is deprecated. Pass `namespace=lambda ctx: (...)` to StoreBackend.",
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        namespace = "filesystem"
-
-        # Prefer the runtime-provided config when present
-        runtime_cfg = getattr(self.runtime, "config", None)
-        if isinstance(runtime_cfg, dict):
-            assistant_id = runtime_cfg.get("metadata", {}).get("assistant_id")
-            if assistant_id:
-                return (assistant_id, namespace)
-            return (namespace,)
-
-        # Fallback to langgraph's context, but guard against errors when
-        # called outside of a runnable context
         try:
-            cfg = get_config()
-        except Exception:  # noqa: BLE001  # Intentional for resilient config fallback
-            return (namespace,)
-
+            runtime: Runtime[Any] | None = get_runtime()
+        except (RuntimeError, KeyError):
+            runtime = None
         try:
-            assistant_id = cfg.get("metadata", {}).get("assistant_id")
-        except Exception:  # noqa: BLE001  # Intentional for resilient config fallback
-            assistant_id = None
+            namespace = self._namespace(cast("Runtime[Any]", runtime))
+        except AttributeError as exc:
+            if runtime is None:
+                msg = (
+                    "The namespace factory tried to read the Runtime, but it is "
+                    "unavailable (running outside a LangGraph graph execution). "
+                    "Use StoreBackend inside a graph (e.g. via create_deep_agent), "
+                    "or pass a namespace factory that does not read the Runtime."
+                )
+                raise RuntimeError(msg) from exc
+            raise
+        return _validate_namespace(namespace)
 
-        if assistant_id:
-            return (assistant_id, namespace)
-        return (namespace,)
-
-    def _convert_store_item_to_file_data(self, store_item: Item) -> dict[str, Any]:
-        """Convert a store Item to FileData format.
+    def _convert_store_item_to_file_data(self, store_item: Item) -> FileData:
+        """Convert current and legacy persisted store content to `FileData`.
 
         Args:
-            store_item: The store Item containing file data.
+            store_item: The store `Item` containing file data.
 
         Returns:
-            FileData dict with content, created_at, and modified_at fields.
+            `FileData` with string content and encoding. Legacy `list[str]`
+                content is joined without modifying the persisted item. Includes
+                `created_at` and `modified_at` when present.
 
         Raises:
-            ValueError: If required fields are missing or have incorrect types.
+            ValueError: If the store item has no content.
+            TypeError: If content is neither a string nor a legacy list of strings.
         """
-        if "content" not in store_item.value or not isinstance(store_item.value["content"], list):
+        raw_content = store_item.value.get("content")
+        if raw_content is None:
             msg = f"Store item does not contain valid content field. Got: {store_item.value.keys()}"
             raise ValueError(msg)
-        if "created_at" not in store_item.value or not isinstance(store_item.value["created_at"], str):
-            msg = f"Store item does not contain valid created_at field. Got: {store_item.value.keys()}"
-            raise ValueError(msg)
-        if "modified_at" not in store_item.value or not isinstance(store_item.value["modified_at"], str):
-            msg = f"Store item does not contain valid modified_at field. Got: {store_item.value.keys()}"
-            raise ValueError(msg)
-        return {
-            "content": store_item.value["content"],
-            "created_at": store_item.value["created_at"],
-            "modified_at": store_item.value["modified_at"],
-        }
 
-    def _convert_file_data_to_store_value(self, file_data: dict[str, Any]) -> dict[str, Any]:
-        """Convert FileData to a dict suitable for store.put().
+        if isinstance(raw_content, list) and all(isinstance(line, str) for line in raw_content):
+            content = "\n".join(raw_content)
+        elif isinstance(raw_content, str):
+            content = raw_content
+        else:
+            msg = f"Store item `content` must be a `str` or legacy `list[str]`, got {type(raw_content).__name__}."
+            raise TypeError(msg)
+
+        result = FileData(
+            content=content,
+            encoding=store_item.value.get("encoding", "utf-8"),
+        )
+        if "created_at" in store_item.value and isinstance(store_item.value["created_at"], str):
+            result["created_at"] = store_item.value["created_at"]
+        if "modified_at" in store_item.value and isinstance(store_item.value["modified_at"], str):
+            result["modified_at"] = store_item.value["modified_at"]
+        return result
+
+    def _convert_file_data_to_store_value(self, file_data: FileData) -> dict[str, Any]:
+        """Convert `FileData` to a dict suitable for `store.put()`.
 
         Args:
-            file_data: The FileData to convert.
+            file_data: The `FileData` to convert.
 
         Returns:
-            Dictionary with content, created_at, and modified_at fields.
+            Dictionary with content and encoding.
+
+                Includes `created_at` and `modified_at` when present in
+                the `FileData`.
         """
-        return {
+        result: dict[str, Any] = {
             "content": file_data["content"],
-            "created_at": file_data["created_at"],
-            "modified_at": file_data["modified_at"],
+            "encoding": file_data["encoding"],
         }
+        if "created_at" in file_data:
+            result["created_at"] = file_data["created_at"]
+        if "modified_at" in file_data:
+            result["modified_at"] = file_data["modified_at"]
+        return result
 
     def _search_store_paginated(
         self,
@@ -256,7 +243,7 @@ class StoreBackend(BackendProtocol):
             namespace: Hierarchical path prefix to search within.
             query: Optional query for natural language search.
             filter: Key-value pairs to filter results.
-            page_size: Number of items to fetch per page (default: 100).
+            page_size: Number of items to fetch per page.
 
         Returns:
             List of all items matching the search criteria.
@@ -287,15 +274,46 @@ class StoreBackend(BackendProtocol):
 
         return all_items
 
-    def ls_info(self, path: str) -> list[FileInfo]:
+    async def _asearch_store_paginated(
+        self,
+        store: BaseStore,
+        namespace: tuple[str, ...],
+        *,
+        query: str | None = None,
+        filter: dict[str, Any] | None = None,  # noqa: A002  # Matches LangGraph BaseStore.asearch() API
+        page_size: int = 100,
+    ) -> list[Item]:
+        """Async version of `_search_store_paginated`."""
+        all_items: list[Item] = []
+        offset = 0
+        while True:
+            page_items = await store.asearch(
+                namespace,
+                query=query,
+                filter=filter,
+                limit=page_size,
+                offset=offset,
+            )
+            if not page_items:
+                break
+            all_items.extend(page_items)
+            if len(page_items) < page_size:
+                break
+            offset += page_size
+
+        return all_items
+
+    def ls(self, path: str) -> LsResult:
         """List files and directories in the specified directory (non-recursive).
 
         Args:
             path: Absolute path to directory.
 
         Returns:
-            List of FileInfo-like dicts for files and directories directly in the directory.
-            Directories have a trailing / in their path and is_dir=True.
+            List of `FileInfo`-like dicts for files and directories directly
+                in the directory.
+
+                Directories have a trailing `/` in their path and `is_dir=True`.
         """
         store = self._get_store()
         namespace = self._get_namespace()
@@ -329,7 +347,7 @@ class StoreBackend(BackendProtocol):
                 fd = self._convert_store_item_to_file_data(item)
             except ValueError:
                 continue
-            size = len("\n".join(fd.get("content", [])))
+            size = len(file_data_to_string(fd))
             infos.append(
                 {
                     "path": item.key,
@@ -343,15 +361,15 @@ class StoreBackend(BackendProtocol):
         infos.extend(FileInfo(path=subdir, is_dir=True, size=0, modified_at="") for subdir in sorted(subdirs))
 
         infos.sort(key=lambda x: x.get("path", ""))
-        return infos
+        return LsResult(entries=infos)
 
     def read(
         self,
         file_path: str,
         offset: int = 0,
         limit: int = 2000,
-    ) -> str:
-        """Read file content with line numbers.
+    ) -> ReadResult:
+        """Read file content for the requested line range.
 
         Args:
             file_path: Absolute file path.
@@ -359,68 +377,75 @@ class StoreBackend(BackendProtocol):
             limit: Maximum number of lines to read.
 
         Returns:
-            Formatted file content with line numbers, or error message.
+            `ReadResult` with raw (unformatted) content for the requested window.
+
+                Line-number formatting is applied by the middleware.
         """
         store = self._get_store()
         namespace = self._get_namespace()
         item: Item | None = store.get(namespace, file_path)
 
         if item is None:
-            return f"Error: File '{file_path}' not found"
+            return ReadResult(error=f"File '{file_path}' not found")
 
         try:
             file_data = self._convert_store_item_to_file_data(item)
         except ValueError as e:
-            return f"Error: {e}"
+            return ReadResult(error=str(e))
 
-        return format_read_response(file_data, offset, limit)
+        if _get_backend_read_file_type(file_path) != "text":
+            return ReadResult(file_data=file_data)
+
+        return slice_read_response(file_data, offset, limit)
 
     async def aread(
         self,
         file_path: str,
         offset: int = 0,
         limit: int = 2000,
-    ) -> str:
+    ) -> ReadResult:
         """Async version of read using native store async methods.
 
-        This avoids sync calls in async context by using store.aget directly.
+        This avoids sync calls in async context by using `store.aget` directly.
         """
         store = self._get_store()
         namespace = self._get_namespace()
         item: Item | None = await store.aget(namespace, file_path)
 
         if item is None:
-            return f"Error: File '{file_path}' not found"
+            return ReadResult(error=f"File '{file_path}' not found")
 
         try:
             file_data = self._convert_store_item_to_file_data(item)
         except ValueError as e:
-            return f"Error: {e}"
+            return ReadResult(error=str(e))
 
-        return format_read_response(file_data, offset, limit)
+        if _get_backend_read_file_type(file_path) != "text":
+            return ReadResult(file_data=file_data)
+
+        return slice_read_response(file_data, offset, limit)
 
     def write(
         self,
         file_path: str,
         content: str,
     ) -> WriteResult:
-        """Create a new file with content.
+        """Write content to a file, creating it or overwriting it if it already exists.
 
-        Returns WriteResult. External storage sets files_update=None.
+        Returns `WriteResult` on success or error.
         """
         store = self._get_store()
         namespace = self._get_namespace()
 
-        # Check if file exists
         existing = store.get(namespace, file_path)
         if existing is not None:
-            return WriteResult(error=f"Cannot write to {file_path} because it already exists. Read and then make an edit, or write to a new path.")
-
-        # Create new file
-        file_data = create_file_data(content)
+            existing_file_data = self._convert_store_item_to_file_data(existing)
+            file_data = update_file_data(existing_file_data, content)
+        else:
+            file_data = create_file_data(content)
         store_value = self._convert_file_data_to_store_value(file_data)
         store.put(namespace, file_path, store_value)
-        return WriteResult(path=file_path, files_update=None)
+        return WriteResult(path=file_path)
 
     async def awrite(
         self,
@@ -429,21 +454,20 @@ class StoreBackend(BackendProtocol):
     ) -> WriteResult:
         """Async version of write using native store async methods.
 
-        This avoids sync calls in async context by using store.aget/aput directly.
+        This avoids sync calls in async context by using `store.aget`/`aput` directly.
         """
         store = self._get_store()
         namespace = self._get_namespace()
 
-        # Check if file exists using async method
         existing = await store.aget(namespace, file_path)
         if existing is not None:
-            return WriteResult(error=f"Cannot write to {file_path} because it already exists. Read and then make an edit, or write to a new path.")
-
-        # Create new file using async method
-        file_data = create_file_data(content)
+            existing_file_data = self._convert_store_item_to_file_data(existing)
+            file_data = update_file_data(existing_file_data, content)
+        else:
+            file_data = create_file_data(content)
         store_value = self._convert_file_data_to_store_value(file_data)
         await store.aput(namespace, file_path, store_value)
-        return WriteResult(path=file_path, files_update=None)
+        return WriteResult(path=file_path)
 
     def edit(
         self,
@@ -454,7 +478,7 @@ class StoreBackend(BackendProtocol):
     ) -> EditResult:
         """Edit a file by replacing string occurrences.
 
-        Returns EditResult. External storage sets files_update=None.
+        Returns `EditResult` on success or error.
         """
         store = self._get_store()
         namespace = self._get_namespace()
@@ -481,7 +505,7 @@ class StoreBackend(BackendProtocol):
         # Update file in store
         store_value = self._convert_file_data_to_store_value(new_file_data)
         store.put(namespace, file_path, store_value)
-        return EditResult(path=file_path, files_update=None, occurrences=int(occurrences))
+        return EditResult(path=file_path, occurrences=int(occurrences))
 
     async def aedit(
         self,
@@ -492,7 +516,7 @@ class StoreBackend(BackendProtocol):
     ) -> EditResult:
         """Async version of edit using native store async methods.
 
-        This avoids sync calls in async context by using store.aget/aput directly.
+        This avoids sync calls in async context by using `store.aget`/`aput` directly.
         """
         store = self._get_store()
         namespace = self._get_namespace()
@@ -519,16 +543,61 @@ class StoreBackend(BackendProtocol):
         # Update file in store using async method
         store_value = self._convert_file_data_to_store_value(new_file_data)
         await store.aput(namespace, file_path, store_value)
-        return EditResult(path=file_path, files_update=None, occurrences=int(occurrences))
+        return EditResult(path=file_path, occurrences=int(occurrences))
+
+    def delete(self, file_path: str) -> DeleteResult:
+        """Delete a file or directory from the store.
+
+        Deleting a path removes the exact key `file_path` plus every key nested
+        under it (the prefix `file_path` + "/"), so a directory is removed
+        recursively. Wildcards (e.g. `*`) in `file_path` are treated literally.
+
+        Args:
+            file_path: Path of the file or directory to delete.
+
+        Returns:
+            `DeleteResult` with `file_path` on success, or an error if no key is
+                stored at or under it.
+        """
+        store = self._get_store()
+        namespace = self._get_namespace()
+
+        items = self._search_store_paginated(store, namespace)
+        # A recursive delete removes the exact key plus everything nested under it.
+        base = file_path.rstrip("/")
+        prefix = base + "/"
+        to_delete = [key for item in items if (key := str(item.key)) == base or key.startswith(prefix)]
+        if not to_delete:
+            return DeleteResult(error=f"Error: File '{file_path}' not found")
+
+        store.batch([PutOp(namespace, key, None) for key in to_delete])
+        return DeleteResult(path=file_path)
+
+    async def adelete(self, file_path: str) -> DeleteResult:
+        """Async version of `delete` using native store async methods."""
+        store = self._get_store()
+        namespace = self._get_namespace()
+
+        items = await self._asearch_store_paginated(store, namespace)
+        base = file_path.rstrip("/")
+        prefix = base + "/"
+        to_delete = [key for item in items if (key := str(item.key)) == base or key.startswith(prefix)]
+        if not to_delete:
+            return DeleteResult(error=f"Error: File '{file_path}' not found")
+
+        await store.abatch([PutOp(namespace, key, None) for key in to_delete])
+        return DeleteResult(path=file_path)
 
     # Removed legacy grep() convenience to keep lean surface
 
-    def grep_raw(
+    def grep(
         self,
         pattern: str,
         path: str | None = None,
         glob: str | None = None,
-    ) -> list[GrepMatch] | str:
+        *,
+        max_count: int | None = None,
+    ) -> GrepResult:
         """Search store files for a literal text pattern."""
         store = self._get_store()
         namespace = self._get_namespace()
@@ -539,10 +608,15 @@ class StoreBackend(BackendProtocol):
                 files[item.key] = self._convert_store_item_to_file_data(item)
             except ValueError:
                 continue
-        return grep_matches_from_files(files, pattern, path, glob)
+        return grep_matches_from_files(files, pattern, path, glob, max_count=max_count)
 
-    def glob_info(self, pattern: str, path: str = "/") -> list[FileInfo]:
-        """Find files matching a glob pattern in the store."""
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        """Find files matching a glob pattern in the store.
+
+        Matching follows the shared backend contract -- see `BackendProtocol.glob`.
+        A bare pattern is basename-at-any-depth, so `*.py` matches nested files.
+        A refused pattern is returned as `GlobResult(error=...)`, not raised.
+        """
         store = self._get_store()
         namespace = self._get_namespace()
         items = self._search_store_paginated(store, namespace)
@@ -552,14 +626,22 @@ class StoreBackend(BackendProtocol):
                 files[item.key] = self._convert_store_item_to_file_data(item)
             except ValueError:
                 continue
-        result = _glob_search_files(files, pattern, path)
+        try:
+            result = _glob_search_files(files, pattern, path)
+        except InvalidGlobPatternError as exc:
+            # `glob` is a tool boundary: report a refused pattern as a result
+            # rather than raising, matching FilesystemBackend and SandboxBackend.
+            # Catch the specific type -- a bare `ValueError` here would also
+            # capture path-normalization failures and mislabel them as pattern
+            # errors, sending the model off rewriting a glob that was fine.
+            return GlobResult(error=str(exc))
         if result == "No files found":
-            return []
+            return GlobResult(matches=[])
         paths = result.split("\n")
         infos: list[FileInfo] = []
         for p in paths:
             fd = files.get(p)
-            size = len("\n".join(fd.get("content", []))) if fd else 0
+            size = len(file_data_to_string(fd)) if fd else 0
             infos.append(
                 {
                     "path": p,
@@ -568,29 +650,37 @@ class StoreBackend(BackendProtocol):
                     "modified_at": fd.get("modified_at", "") if fd else "",
                 }
             )
-        return infos
+        return GlobResult(matches=infos)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Upload multiple files to the store.
 
+        Binary files (images, PDFs, etc.) are stored as base64-encoded strings.
+        Text files are stored as utf-8 strings.
+
         Args:
-            files: List of (path, content) tuples where content is bytes.
+            files: List of `(path, content)` tuples where content is bytes.
 
         Returns:
-            List of FileUploadResponse objects, one per input file.
-            Response order matches input order.
+            List of `FileUploadResponse` objects, one per input file.
+
+                Response order matches input order.
         """
         store = self._get_store()
         namespace = self._get_namespace()
         responses: list[FileUploadResponse] = []
 
         for path, content in files:
-            content_str = content.decode("utf-8")
-            # Create file data
-            file_data = create_file_data(content_str)
+            try:
+                content_str = content.decode("utf-8")
+                encoding = "utf-8"
+            except UnicodeDecodeError:
+                content_str = base64.standard_b64encode(content).decode("ascii")
+                encoding = "base64"
+
+            file_data = create_file_data(content_str, encoding=encoding)
             store_value = self._convert_file_data_to_store_value(file_data)
 
-            # Store the file
             store.put(namespace, path, store_value)
             responses.append(FileUploadResponse(path=path, error=None))
 
@@ -603,8 +693,9 @@ class StoreBackend(BackendProtocol):
             paths: List of file paths to download.
 
         Returns:
-            List of FileDownloadResponse objects, one per input path.
-            Response order matches input order.
+            List of `FileDownloadResponse` objects, one per input path.
+
+                Response order matches input order.
         """
         store = self._get_store()
         namespace = self._get_namespace()
@@ -618,9 +709,10 @@ class StoreBackend(BackendProtocol):
                 continue
 
             file_data = self._convert_store_item_to_file_data(item)
-            # Convert file data to bytes
             content_str = file_data_to_string(file_data)
-            content_bytes = content_str.encode("utf-8")
+
+            encoding = file_data["encoding"]
+            content_bytes = base64.standard_b64decode(content_str) if encoding == "base64" else content_str.encode("utf-8")
 
             responses.append(FileDownloadResponse(path=path, content=content_bytes, error=None))
 

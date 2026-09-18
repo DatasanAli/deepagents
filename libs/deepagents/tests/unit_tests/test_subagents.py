@@ -5,26 +5,37 @@ are invoked, how they return results, and how state is managed between parent
 and child agents.
 """
 
-import warnings
+import dataclasses
+import json
+import uuid
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
+from unittest.mock import MagicMock
 
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import TodoListMiddleware
+from langchain.agents.middleware.types import AgentMiddleware, AgentState, PrivateStateAttr
 from langchain.agents.structured_output import ToolStrategy
 from langchain.tools import ToolRuntime
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langchain_core.tools import tool
+from langchain_core.callbacks import BaseCallbackHandler, CallbackManagerForLLMRun
+from langchain_core.language_models import BaseChatModel, LanguageModelInput
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
+from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.types import Command
+from langsmith import Client
+from langsmith.run_helpers import tracing_context
 from pydantic import BaseModel, Field
 
 from deepagents.backends.filesystem import FilesystemBackend
 from deepagents.graph import create_deep_agent
-from deepagents.middleware.skills import SkillsMiddleware
-from deepagents.middleware.subagents import CompiledSubAgent, SubAgent, SubAgentMiddleware
+from deepagents.middleware.skills import SkillMetadata, SkillsMiddleware
+from deepagents.middleware.subagents import CompiledSubAgent, SubAgent
 from tests.unit_tests.chat_model import GenericFakeChatModel
 
 
@@ -41,8 +52,80 @@ Instructions go here.
 """
 
 
+class _ScriptedChatModel(BaseChatModel):
+    """Fake chat model that returns a fixed scripted sequence of AIMessages.
+
+    Each call to `_generate` returns the next message in `responses`;
+    once exhausted, it repeats the final response. This avoids `StopIteration`
+    bugs that arise with plain iterators under langgraph's generator runner.
+    """
+
+    responses: list[AIMessage] = []  # noqa: RUF012  # Pydantic field, per-instance
+    tools: Sequence[dict[str, Any] | type | Callable | BaseTool] = ()
+    _call_idx: int = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def _generate(
+        self,
+        messages: Sequence[Any],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        idx = min(self._call_idx, len(self.responses) - 1)
+        self._call_idx += 1
+        return ChatResult(generations=[ChatGeneration(message=self.responses[idx])])
+
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any] | type | Callable | BaseTool],
+        *,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, AIMessage]:
+        self.tools = tools
+        return self
+
+
 class TestSubAgents:
     """Tests for sub-agent middleware functionality."""
+
+    def test_create_deep_agent_routes_async_subagents_from_subagents_param(self) -> None:
+        agent = create_deep_agent(
+            model=GenericFakeChatModel(messages=iter([AIMessage(content="done")])),
+            subagents=[
+                {
+                    "name": "remote-researcher",
+                    "description": "Researches things remotely.",
+                    "graph_id": "research_graph",
+                    "url": "http://localhost:8123",
+                }
+            ],
+        )
+
+        agent_tools = agent.nodes["tools"].bound._tools_by_name
+        assert "task" in agent_tools
+        assert "start_async_task" in agent_tools
+        assert "check_async_task" in agent_tools
+
+    def test_create_deep_agent_keeps_sync_subagents_in_task_middleware(self) -> None:
+        agent = create_deep_agent(
+            model=GenericFakeChatModel(messages=iter([AIMessage(content="done")])),
+            subagents=[
+                {
+                    "name": "writer",
+                    "description": "Writes summaries.",
+                    "system_prompt": "Write summaries.",
+                }
+            ],
+        )
+
+        agent_tools = agent.nodes["tools"].bound._tools_by_name
+        assert "task" in agent_tools
+        assert "start_async_task" not in agent_tools
 
     def test_subagent_returns_final_message_as_tool_result(self) -> None:
         """Test that a subagent's final message is returned as a ToolMessage.
@@ -245,6 +328,270 @@ class TestSubAgents:
         assert multiplication_tool_message.content == "The product of 4 and 6 is 24.", (
             f"Multiplication subagent should return exact message, got: {multiplication_tool_message.content}"
         )
+
+    def test_private_state_does_not_propagate_between_sibling_subagents(self) -> None:
+        """A private state field should not propagate from one sibling subagent to another."""
+
+        class _LocalPrivateState(AgentState):
+            shared_value: Annotated[str | None, PrivateStateAttr]
+
+        class _LocalPrivateMiddleware(AgentMiddleware[_LocalPrivateState, Any, Any]):
+            state_schema = _LocalPrivateState
+
+            def before_agent(self, state: _LocalPrivateState, runtime: object) -> dict[str, Any] | None:
+                if "shared_value" in state:
+                    return None
+                return {"shared_value": "seeded"}
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Seed the interpreter state",
+                                    "subagent_type": "writer",
+                                },
+                                "id": "call_writer",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Read the interpreter state",
+                                    "subagent_type": "reader",
+                                },
+                                "id": "call_reader",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+
+        writer_model = GenericFakeChatModel(messages=iter([AIMessage(content="writer saw seeded")]))
+        reader_model = GenericFakeChatModel(messages=iter([AIMessage(content="reader saw missing")]))
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                SubAgent(
+                    name="writer",
+                    description="Writes state.",
+                    system_prompt="Write the seeded private state value and report completion.",
+                    model=writer_model,
+                    middleware=[_LocalPrivateMiddleware()],
+                ),
+                SubAgent(
+                    name="reader",
+                    description="Reads state.",
+                    system_prompt="Read the private state value and report what you received.",
+                    model=reader_model,
+                ),
+            ],
+        )
+
+        result = parent_agent.invoke(
+            {"messages": [HumanMessage(content="run the two subagents")]},
+            config={"configurable": {"thread_id": "test_shared_quickjs_subagents"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 2
+        assert "seeded" in tool_messages[0].content
+        assert "missing" in tool_messages[1].content
+
+    def test_private_state_does_not_propagate_from_parent_to_subagent(self) -> None:
+        """A private state field on the parent should not be visible to a child subagent."""
+
+        class _ParentPrivateState(AgentState):
+            shared_value: Annotated[str | None, PrivateStateAttr]
+
+        class _ChildCaptureState(AgentState):
+            shared_value: Annotated[str | None, PrivateStateAttr]
+
+        captured_child_states: list[dict[str, Any]] = []
+
+        class _ChildCaptureMiddleware(AgentMiddleware[_ChildCaptureState, Any, Any]):
+            state_schema = _ChildCaptureState
+
+            def before_agent(self, state: _ChildCaptureState, runtime: object) -> dict[str, Any] | None:
+                captured_child_states.append(dict(state))
+                return None
+
+        class _ParentSeedMiddleware(AgentMiddleware[_ParentPrivateState, Any, Any]):
+            state_schema = _ParentPrivateState
+
+            def before_agent(self, state: _ParentPrivateState, runtime: object) -> dict[str, Any] | None:
+                if "shared_value" in state:
+                    return None
+                return {"shared_value": "parent-secret"}
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Run the child subagent",
+                                    "subagent_type": "child",
+                                },
+                                "id": "call_child",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+
+        child_model = GenericFakeChatModel(messages=iter([AIMessage(content="child done")]))
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            middleware=[_ParentSeedMiddleware()],
+            subagents=[
+                SubAgent(
+                    name="child",
+                    description="Captures its incoming state.",
+                    system_prompt="Capture the incoming state and complete the task.",
+                    model=child_model,
+                    middleware=[_ChildCaptureMiddleware()],
+                ),
+            ],
+        )
+
+        result = parent_agent.invoke(
+            {"messages": [HumanMessage(content="run the child subagent")]},
+            config={
+                "configurable": {"thread_id": "test_private_state_parent_to_child"},
+                "metadata": {"shared_value": "parent-secret"},
+            },
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        assert "child done" in tool_messages[0].content
+        assert captured_child_states, "Child subagent should have received state"
+        assert "shared_value" not in captured_child_states[0]
+
+    def test_private_state_from_custom_state_schema_does_not_propagate_to_subagent(self) -> None:
+        """Private fields on `create_deep_agent(state_schema=...)` should not reach subagents."""
+
+        class _ParentState(AgentState):
+            parent_secret: Annotated[str | None, PrivateStateAttr]
+            public_value: str | None
+
+        captured_subagent_states: list[dict[str, Any]] = []
+
+        @tool
+        def seed_parent_state(runtime: ToolRuntime) -> Command:
+            """Seed parent state."""
+            return Command(
+                update={
+                    "parent_secret": "parent-secret",
+                    "public_value": "parent-public",
+                    "messages": [ToolMessage(content="seeded", tool_call_id=runtime.tool_call_id)],
+                }
+            )
+
+        @tool
+        def capture_subagent_state(query: str, runtime: ToolRuntime) -> str:
+            """Capture subagent state."""
+            captured_subagent_states.append(dict(runtime.state))
+            return f"captured {query}"
+
+        parent_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "seed_parent_state",
+                                "args": {},
+                                "id": "call_seed_parent_state",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Capture the incoming state",
+                                    "subagent_type": "child",
+                                },
+                                "id": "call_child",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+        child_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "capture_subagent_state",
+                                "args": {"query": "state"},
+                                "id": "call_capture_subagent_state",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="child done"),
+                ]
+            )
+        )
+
+        parent_agent = create_deep_agent(
+            model=parent_model,
+            tools=[seed_parent_state],
+            checkpointer=InMemorySaver(),
+            state_schema=_ParentState,
+            subagents=[
+                SubAgent(
+                    name="child",
+                    description="Captures its incoming state.",
+                    system_prompt="Capture the incoming state and complete the task.",
+                    model=child_model,
+                    tools=[capture_subagent_state],
+                )
+            ],
+        )
+
+        parent_agent.invoke(
+            {"messages": [HumanMessage(content="seed state and run the child subagent")]},
+            config={"configurable": {"thread_id": "test_private_state_schema_parent_to_child"}},
+        )
+
+        assert captured_subagent_states, "Child subagent should have captured state"
+        assert captured_subagent_states[0]["public_value"] == "parent-public"
+        assert "parent_secret" not in captured_subagent_states[0]
 
     def test_agent_with_structured_output_tool_strategy(self) -> None:
         """Test that an agent with ToolStrategy properly generates structured output.
@@ -521,6 +868,427 @@ class TestSubAgents:
             f"Expected JavaScript research result in message, got: {javascript_tool_message.content}"
         )
 
+    def test_subagent_propagates_recursion_limit_to_tool_runtime(self) -> None:
+        """Test that subagent tools receive the parent's recursion limit via `ToolRuntime.config`."""
+        captured_config: Any = None
+
+        @tool
+        def capture_recursion_limit(runtime: ToolRuntime) -> str:
+            """Capture the recursion limit from runtime config."""
+            nonlocal captured_config
+            captured_config = runtime.config
+            return "OK"
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Check the recursion limit and report it.",
+                                    "subagent_type": "general-purpose",
+                                },
+                                "id": "call_subagent_recursion_limit",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="The subagent finished successfully."),
+                ]
+            )
+        )
+
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "capture_recursion_limit",
+                                "args": {},
+                                "id": "call_capture_recursion_limit",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+
+        compiled_subagent = create_agent(
+            model=subagent_chat_model,
+            tools=[capture_recursion_limit],
+            name="subagent-runtime-check",
+        ).with_config({"recursion_limit": 5000})
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="general-purpose",
+                    description="A general-purpose agent for various tasks.",
+                    runnable=compiled_subagent,
+                )
+            ],
+        )
+
+        result = parent_agent.invoke(
+            {"messages": [HumanMessage(content="Run the recursion limit check.")]},
+            config={
+                "configurable": {"thread_id": str(uuid.uuid4())},
+                "tags": ["hello"],
+            },
+            durability="exit",
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        assert captured_config is not None
+        assert captured_config["recursion_limit"] == 5000
+        # Pregel merges the runtime recursion_limit patch with the subagent's own
+        # config instead of replacing it wholesale.
+        assert captured_config["tags"] == ["hello"]
+        # CompiledSubAgent.name takes precedence over the name set in create_agent()
+        # so that lc_agent_name in streamed chunks reflects the declared subagent name.
+        assert captured_config["metadata"]["lc_agent_name"] == "general-purpose"
+
+    def test_subagent_inherits_parent_user_metadata(self) -> None:
+        """User metadata set on the parent invoke reaches subagent runs (deepagents#3634).
+
+        `langgraph`'s `ensure_config` seeds each run's metadata from the ambient
+        parent config and merges it per-key (langgraph#7926). A user key like
+        `customer_id` therefore propagates into subagent runs, while the
+        subagent's bound `lc_agent_name` wins the key collision and is preserved.
+
+        Requires a `langgraph` that includes langgraph#7926's merge semantics;
+        with the older overwrite behaviour the parent metadata is dropped.
+        """
+        captured_config: Any = None
+
+        @tool
+        def capture_metadata(runtime: ToolRuntime) -> str:
+            """Capture the runtime config from inside the subagent."""
+            nonlocal captured_config
+            captured_config = runtime.config
+            return "OK"
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Capture metadata and report it.",
+                                    "subagent_type": "general-purpose",
+                                },
+                                "id": "call_subagent_metadata",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="The subagent finished successfully."),
+                ]
+            )
+        )
+
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "capture_metadata",
+                                "args": {},
+                                "id": "call_capture_metadata",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+
+        compiled_subagent = create_agent(
+            model=subagent_chat_model,
+            tools=[capture_metadata],
+            name="subagent-runtime-check",
+        )
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="general-purpose",
+                    description="A general-purpose agent for various tasks.",
+                    runnable=compiled_subagent,
+                )
+            ],
+        )
+
+        parent_agent.invoke(
+            {"messages": [HumanMessage(content="Run the metadata check.")]},
+            config={
+                "configurable": {"thread_id": str(uuid.uuid4())},
+                # `lc_agent_name` collides with the subagent's bound identity (it
+                # must keep its own value); `customer_id` is a non-colliding user
+                # key that must survive the merge into the subagent's runs.
+                "metadata": {"customer_id": "abc-123", "lc_agent_name": "parent-agent"},
+            },
+            durability="exit",
+        )
+
+        assert captured_config is not None
+        subagent_metadata = captured_config["metadata"]
+        # User-set parent metadata propagated into the subagent run.
+        assert subagent_metadata["customer_id"] == "abc-123"
+        # The subagent's bound identity won the `lc_agent_name` collision.
+        assert subagent_metadata["lc_agent_name"] == "general-purpose"
+
+    def test_subagent_inherits_interrupt_on_from_parent_agent(self) -> None:
+        interrupt_payloads: list[Any] = []
+
+        @tool
+        def requires_approval() -> str:
+            """A tool that should trigger HITL."""
+            return "approved"
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Use the approval-gated tool.",
+                                    "subagent_type": "specialist",
+                                },
+                                "id": "call_interrupt_inherited",
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                ]
+            )
+        )
+
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "requires_approval",
+                                "args": {},
+                                "id": "call_requires_approval",
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                ]
+            )
+        )
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            interrupt_on={"requires_approval": True},
+            subagents=[
+                {
+                    "name": "specialist",
+                    "description": "Uses an approval-gated tool.",
+                    "system_prompt": "Use the approval-gated tool.",
+                    "model": subagent_chat_model,
+                    "tools": [requires_approval],
+                }
+            ],
+        )
+
+        for chunk in parent_agent.stream(
+            {"messages": [HumanMessage(content="Delegate to the specialist.")]},
+            config={"configurable": {"thread_id": str(uuid.uuid4())}},
+            stream_mode="updates",
+        ):
+            if "__interrupt__" in chunk:
+                interrupt_payloads.extend(chunk["__interrupt__"])
+
+        assert len(interrupt_payloads) == 1
+        interrupt_value = interrupt_payloads[0].value
+        assert len(interrupt_value["action_requests"]) == 1
+        action_request = interrupt_value["action_requests"][0]
+        assert action_request["name"] == "requires_approval"
+        assert action_request["args"] == {}
+        assert "requires_approval" in action_request["description"]
+        assert interrupt_value["review_configs"][0]["action_name"] == "requires_approval"
+
+    def test_subagent_interrupt_on_override_disables_parent_interrupt(self) -> None:
+        called = False
+
+        @tool
+        def requires_approval() -> str:
+            """A tool that should not trigger HITL when overridden."""
+            nonlocal called
+            called = True
+            return "approved"
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Use the approval-gated tool.",
+                                    "subagent_type": "specialist",
+                                },
+                                "id": "call_interrupt_override",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "requires_approval",
+                                "args": {},
+                                "id": "call_requires_approval_override",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="tool completed"),
+                ]
+            )
+        )
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            interrupt_on={"requires_approval": True},
+            subagents=[
+                {
+                    "name": "specialist",
+                    "description": "Uses an approval-gated tool.",
+                    "system_prompt": "Use the approval-gated tool.",
+                    "model": subagent_chat_model,
+                    "tools": [requires_approval],
+                    "interrupt_on": {"requires_approval": False},
+                }
+            ],
+        )
+
+        result = parent_agent.invoke(
+            {"messages": [HumanMessage(content="Delegate to the specialist.")]},
+            config={"configurable": {"thread_id": str(uuid.uuid4())}},
+        )
+
+        assert called is True
+        assert "__interrupt__" not in result
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == "tool completed"
+
+    @pytest.mark.xfail(
+        reason="callbacks in parent config are not forwarded to subagent invocations (see #2315)",
+        strict=True,
+    )
+    def test_subagent_propagates_callbacks_to_model_calls(self) -> None:
+        """Test that callbacks in parent config are forwarded to subagent model invocations.
+
+        Regression test for https://github.com/langchain-ai/deepagents/issues/2315.
+        """
+        llm_start_agent_names: list[str] = []
+
+        class CapturingCallback(BaseCallbackHandler):
+            def on_llm_start(self, serialized: dict, prompts: list, **kwargs: Any) -> None:
+                llm_start_agent_names.append(kwargs.get("name", "unknown"))
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Do something.",
+                                    "subagent_type": "general-purpose",
+                                },
+                                "id": "call_subagent_callback",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            )
+        )
+
+        subagent_chat_model = GenericFakeChatModel(messages=iter([AIMessage(content="Subagent done.")]))
+
+        compiled_subagent = create_agent(
+            model=subagent_chat_model,
+            name="callback-check-subagent",
+        )
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="general-purpose",
+                    description="A general-purpose agent.",
+                    runnable=compiled_subagent,
+                )
+            ],
+        )
+
+        callback = CapturingCallback()
+
+        parent_agent.invoke(
+            {"messages": [HumanMessage(content="Run the callback check.")]},
+            config={
+                "configurable": {"thread_id": str(uuid.uuid4())},
+                "callbacks": [callback],
+            },
+            durability="exit",
+        )
+
+        # All three LLM calls (2 parent + 1 subagent) should trigger the callback
+        assert len(llm_start_agent_names) == 3, (
+            f"Expected callbacks from 2 parent + 1 subagent LLM calls, but only got {len(llm_start_agent_names)}: {llm_start_agent_names}"
+        )
+        # The subagent name should be identifiable in at least one callback
+        assert any(name == "callback-check-subagent" for name in llm_start_agent_names), (
+            f"Subagent LLM call should have triggered callback with correct name, got: {llm_start_agent_names}"
+        )
+
     def test_parallel_subagents_with_different_structured_outputs(self) -> None:
         """Test that multiple subagents with different structured outputs work correctly.
 
@@ -684,28 +1452,353 @@ class TestSubAgents:
             "Parent agent state should not contain structured_response key (it should be excluded per _EXCLUDED_STATE_KEYS)"
         )
 
-        # Verify the exact content of the ToolMessages
-        # When a subagent uses ToolStrategy for structured output, the default tool message
-        # content shows the structured response using the Pydantic model's string representation
+        # When a subagent produces a structured_response, the ToolMessage content is
+        # the JSON-serialized structured data (not the last message text).
         weather_tool_message = tool_messages_by_id["call_weather"]
-        expected_weather_content = "Returning structured response: city='Tokyo' temperature_celsius=22.5 humidity_percent=65"
-        assert weather_tool_message.content == expected_weather_content, (
-            f"Expected weather ToolMessage content:\n{expected_weather_content}\nGot:\n{weather_tool_message.content}"
+        weather_parsed = CityWeather.model_validate_json(weather_tool_message.content)
+        assert weather_parsed == CityWeather(city="Tokyo", temperature_celsius=22.5, humidity_percent=65), (
+            f"Expected JSON-serialized weather data, got: {weather_tool_message.content}"
         )
 
         population_tool_message = tool_messages_by_id["call_population"]
-        expected_population_content = "Returning structured response: city='Tokyo' population=14000000 metro_area_population=37400000"
-        assert population_tool_message.content == expected_population_content, (
-            f"Expected population ToolMessage content:\n{expected_population_content}\nGot:\n{population_tool_message.content}"
+        population_parsed = CityPopulation.model_validate_json(population_tool_message.content)
+        assert population_parsed == CityPopulation(city="Tokyo", population=14000000, metro_area_population=37400000), (
+            f"Expected JSON-serialized population data, got: {population_tool_message.content}"
         )
 
-    def test_lc_agent_name_and_tags_in_streaming_metadata(self) -> None:
-        """Test that lc_agent_name and tags are correctly set in streaming metadata.
+    def test_structured_response_serialized_as_tool_message(self) -> None:
+        """Test that structured_response is JSON-serialized as ToolMessage content.
+
+        When a subagent produces a `structured_response`, the middleware should
+        JSON-serialize it as the ToolMessage content instead of extracting the
+        last message text.
+        """
+        structured_data = {
+            "findings": "Renewable energy adoption is accelerating",
+            "confidence": 0.92,
+            "sources": 3,
+        }
+
+        mock_subagent = RunnableLambda(
+            lambda _: {
+                "messages": [AIMessage(content="Here are my findings about renewable energy.")],
+                "structured_response": structured_data,
+            }
+        )
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Analyze renewable energy trends",
+                                    "subagent_type": "analyzer",
+                                },
+                                "id": "call_structured",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+
+        agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="analyzer",
+                    description="An analysis agent",
+                    runnable=mock_subagent,
+                ),
+            ],
+        )
+
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="Analyze renewable energy")]},
+            config={"configurable": {"thread_id": f"test-structured-{uuid.uuid4().hex}"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        task_tool_message = tool_messages[0]
+        assert task_tool_message.content == json.dumps(structured_data)
+
+        parsed = json.loads(task_tool_message.content)
+        assert parsed == structured_data
+
+    def test_structured_response_dataclass_serialized_as_tool_message(self) -> None:
+        """Test that a dataclass structured_response is JSON-serialized correctly.
+
+        Dataclass instances don't have `model_dump_json` and aren't natively
+        JSON-serializable, so the middleware must convert them via
+        `dataclasses.asdict` before calling `json.dumps`.
+        """
+
+        @dataclasses.dataclass
+        class AnalysisResult:
+            findings: str
+            confidence: float
+            sources: int
+
+        structured_instance = AnalysisResult(
+            findings="Renewable energy adoption is accelerating",
+            confidence=0.92,
+            sources=3,
+        )
+
+        mock_subagent = RunnableLambda(
+            lambda _: {
+                "messages": [AIMessage(content="Here are my findings.")],
+                "structured_response": structured_instance,
+            }
+        )
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Analyze trends",
+                                    "subagent_type": "analyzer",
+                                },
+                                "id": "call_dc",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+
+        agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="analyzer",
+                    description="An analysis agent",
+                    runnable=mock_subagent,
+                ),
+            ],
+        )
+
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="Analyze")]},
+            config={"configurable": {"thread_id": f"test-dc-structured-{uuid.uuid4().hex}"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        task_tool_message = tool_messages[0]
+
+        parsed = json.loads(task_tool_message.content)
+        assert parsed == {
+            "findings": "Renewable energy adoption is accelerating",
+            "confidence": 0.92,
+            "sources": 3,
+        }
+
+    def test_structured_response_pydantic_serialized_as_tool_message(self) -> None:
+        """Test that a Pydantic model structured_response uses model_dump_json."""
+
+        class AnalysisResult(BaseModel):
+            findings: str
+            confidence: float
+
+        structured_instance = AnalysisResult(
+            findings="Solar is growing fast",
+            confidence=0.95,
+        )
+
+        mock_subagent = RunnableLambda(
+            lambda _: {
+                "messages": [AIMessage(content="Here are my findings.")],
+                "structured_response": structured_instance,
+            }
+        )
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Analyze trends",
+                                    "subagent_type": "analyzer",
+                                },
+                                "id": "call_pydantic",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+
+        agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="analyzer",
+                    description="An analysis agent",
+                    runnable=mock_subagent,
+                ),
+            ],
+        )
+
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="Analyze")]},
+            config={"configurable": {"thread_id": f"test-pydantic-structured-{uuid.uuid4().hex}"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        task_tool_message = tool_messages[0]
+
+        parsed = AnalysisResult.model_validate_json(task_tool_message.content)
+        assert parsed == AnalysisResult(findings="Solar is growing fast", confidence=0.95)
+
+    def test_fallback_to_last_message_without_structured_response(self) -> None:
+        """Test fallback to last message when no structured_response is present.
+
+        When a subagent does not produce a `structured_response`, the middleware
+        should fall back to extracting the last message text.
+        """
+        mock_subagent = RunnableLambda(
+            lambda _: {
+                "messages": [AIMessage(content="Plain text result without structured response")],
+            }
+        )
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Do work",
+                                    "subagent_type": "worker",
+                                },
+                                "id": "call_plain",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+
+        agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="worker",
+                    description="A worker agent",
+                    runnable=mock_subagent,
+                ),
+            ],
+        )
+
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="Test")]},
+            config={"configurable": {"thread_id": f"test-no-structured-{uuid.uuid4().hex}"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        task_tool_message = tool_messages[0]
+        assert task_tool_message.content == "Plain text result without structured response"
+
+    def test_fallback_skips_trailing_empty_ai_message(self) -> None:
+        """Skip a trailing empty AIMessage and use the last AIMessage with text.
+
+        Anthropic/Bedrock occasionally emits an empty `end_turn` AIMessage after
+        a successful final tool call. The middleware should walk back to the
+        prior AIMessage carrying the real answer instead of forwarding an empty
+        ToolMessage.
+        """
+        mock_subagent = RunnableLambda(
+            lambda _: {
+                "messages": [
+                    AIMessage(content="The real answer from the subagent."),
+                    AIMessage(content=""),
+                ],
+            }
+        )
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Do work",
+                                    "subagent_type": "worker",
+                                },
+                                "id": "call_trailing_empty",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+
+        agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                CompiledSubAgent(
+                    name="worker",
+                    description="A worker agent",
+                    runnable=mock_subagent,
+                ),
+            ],
+        )
+
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="Test")]},
+            config={"configurable": {"thread_id": f"test-trailing-empty-{uuid.uuid4().hex}"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == "The real answer from the subagent."
+
+    def test_subagent_streaming_emits_messages_and_updates_from_subgraph(self) -> None:
+        """Test end-to-end subagent streaming with `subgraphs=True`.
 
         Verifies:
-        1. Parent content chunks have lc_agent_name='supervisor'
-        2. Subagent content chunks have lc_agent_name='worker'
-        3. Tags from parent config appear in subagent streaming chunks
+        1. Parent and subagent message chunks are both streamed in `messages` mode.
+        2. Parent and subagent completed messages are both streamed in `updates` mode.
+        3. Subagent message metadata includes its `lc_agent_name`, inherited tags, and config metadata.
+        4. The subagent's tool result is surfaced back through the parent tools update.
         """
         parent_content = "PARENT_RESPONSE"
         subagent_content = "SUBAGENT_RESPONSE"
@@ -727,9 +1820,13 @@ class TestSubAgents:
                     ),
                     AIMessage(content=parent_content),
                 ]
-            )
+            ),
+            stream_delimiter="_",
         )
-        subagent_chat_model = GenericFakeChatModel(messages=iter([AIMessage(content=subagent_content)]))
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter([AIMessage(content=subagent_content)]),
+            stream_delimiter="_",
+        )
 
         compiled_subagent = create_agent(model=subagent_chat_model, name="worker")
         parent_agent = create_deep_agent(
@@ -739,28 +1836,381 @@ class TestSubAgents:
             subagents=[CompiledSubAgent(name="worker", description="Does work.", runnable=compiled_subagent)],
         )
 
-        saw_parent_content = saw_subagent_content = False
-        for _ns, (chunk, metadata) in parent_agent.stream(
+        saw_parent_message_chunk = False
+        saw_subagent_message_chunk = False
+        saw_subagent_update = False
+        saw_parent_tools_update = False
+        saw_parent_model_update = False
+
+        seen_agent_names: set[str | None] = set()
+
+        for ns, stream_mode, data in parent_agent.stream(
             {"messages": [HumanMessage(content="Do something")]},
-            stream_mode="messages",
+            stream_mode=["messages", "updates"],
             subgraphs=True,
             config={"configurable": {"thread_id": "test_thread"}, "tags": test_tags},
         ):
-            agent_name = metadata.get("lc_agent_name")
-            tags = metadata.get("tags", [])
+            if stream_mode == "messages":
+                message_chunk, metadata = data
+                agent_name = metadata.get("lc_agent_name")
+                seen_agent_names.add(agent_name)
+                tags = metadata.get("tags", [])
 
-            # Check parent content has correct agent name
-            if parent_content in chunk.content and not saw_parent_content:
-                assert agent_name == "supervisor", f"Parent content should have agent_name='supervisor', got '{agent_name}'"
-                saw_parent_content = True
+                if parent_content.split("_", maxsplit=1)[0] in message_chunk.content and agent_name == "supervisor":
+                    saw_parent_message_chunk = True
 
-            # Check subagent content has correct agent name and tags
-            if subagent_content in chunk.content and agent_name == "worker" and not saw_subagent_content:
-                assert all(t in tags for t in test_tags), f"Subagent chunk missing tags. Expected {test_tags}, got {tags}"
-                saw_subagent_content = True
+                if subagent_content.split("_", maxsplit=1)[0] in message_chunk.content and agent_name == "worker":
+                    assert all(t in tags for t in test_tags), f"Subagent chunk missing tags. Expected {test_tags}, got {tags}"
+                    saw_subagent_message_chunk = True
 
-        assert saw_parent_content, "Should have seen parent content with supervisor agent name"
-        assert saw_subagent_content, "Should have seen subagent content with worker agent name and tags"
+            elif stream_mode == "updates":
+                update = data
+                if "model" in update and ns and ns[-1].startswith("tools:"):
+                    subagent_message = update["model"]["messages"][-1]
+                    assert subagent_message.content == subagent_content.replace("_", "")
+                    saw_subagent_update = True
+                elif "tools" in update and ns == ():
+                    tool_message = update["tools"]["messages"][-1]
+                    assert tool_message.content == subagent_content.replace("_", "")
+                    saw_parent_tools_update = True
+                elif "model" in update and ns == ():
+                    parent_message = update["model"]["messages"][-1]
+                    if parent_message.content == parent_content.replace("_", ""):
+                        saw_parent_model_update = True
+
+        assert saw_parent_message_chunk, "Should have seen parent message chunks in the stream"
+        assert saw_subagent_message_chunk, "Should have seen subagent message chunks in the stream"
+        assert saw_subagent_update, "Should have seen a subagent model update in the stream"
+        assert saw_parent_tools_update, "Should have seen the parent tools update with the subagent result"
+        assert saw_parent_model_update, "Should have seen the parent final model update in the stream"
+        assert seen_agent_names == {"supervisor", "worker"}
+
+    def test_forked_subagent_messages_are_hidden_unless_subgraphs_requested(self) -> None:
+        """A fork receives history once without replaying it into either output stream."""
+        history_one = "HISTORY_MESSAGE_ONE"
+        history_two = "HISTORY_MESSAGE_TWO"
+
+        def input_messages() -> list[HumanMessage | AIMessage]:
+            return [
+                HumanMessage(content="The ticket is T-123"),
+                AIMessage(content=history_one),
+                AIMessage(content=history_two),
+            ]
+
+        def build_agent() -> tuple[object, GenericFakeChatModel]:
+            parent = GenericFakeChatModel(
+                messages=iter(
+                    [
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "task",
+                                    "args": {"description": "Continue with ticket T-123", "subagent_type": "worker"},
+                                    "id": "call_worker",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        ),
+                        AIMessage(content="PARENT_FINAL"),
+                    ]
+                ),
+                stream_delimiter="_",
+            )
+            worker = GenericFakeChatModel(
+                messages=iter([AIMessage(content="FORK_PRIVATE_RESULT")]),
+                stream_delimiter="_",
+            )
+            return (
+                create_deep_agent(
+                    model=parent,
+                    subagents=[
+                        {
+                            "name": "worker",
+                            "description": "Continues the current conversation.",
+                            "model": worker,
+                            "mode": "fork",
+                        }
+                    ],
+                ),
+                worker,
+            )
+
+        root_agent, worker = build_agent()
+        root_ai_chunks: list[str] = []
+        root_tool_messages: list[str] = []
+        for chunk, _metadata in root_agent.stream(
+            {"messages": input_messages()},
+            stream_mode="messages",
+        ):
+            if chunk.type == "tool":
+                root_tool_messages.append(str(chunk.content))
+            else:
+                root_ai_chunks.append(str(chunk.content))
+
+        inherited_messages = worker.call_history[0]["messages"]
+        assert sum(message.content == history_one for message in inherited_messages) == 1
+        assert sum(message.content == history_two for message in inherited_messages) == 1
+
+        # The final result is deliberately returned as a root ToolMessage, but
+        # neither the fork's intermediate output nor replayed conversation history
+        # may appear as parent model output.
+        assert not any("FORK" in chunk or "PRIVATE" in chunk for chunk in root_ai_chunks)
+        assert not any(history in chunk for history in (history_one, history_two) for chunk in root_ai_chunks)
+        assert any("PARENT" in chunk for chunk in root_ai_chunks)
+        assert any("FORKPRIVATE" in message for message in root_tool_messages)
+
+        subgraph_agent, _worker = build_agent()
+        fork_chunks: list[str] = []
+        for namespace, mode, data in subgraph_agent.stream(
+            {"messages": input_messages()},
+            stream_mode=["messages", "updates"],
+            subgraphs=True,
+        ):
+            if mode != "messages" or not namespace:
+                continue
+            chunk, metadata = data
+            if metadata.get("lc_agent_name") == "worker":
+                fork_chunks.append(str(chunk.content))
+                assert namespace[-1].startswith("tools:")
+
+        assert any("FORK" in chunk or "PRIVATE" in chunk for chunk in fork_chunks)
+        assert not any(history in chunk for history in (history_one, history_two) for chunk in fork_chunks)
+
+    def test_subagent_checkpoint_history_is_readable(self) -> None:
+        """A task subagent's transcript is recoverable from the parent's checkpointer.
+
+        Read through the checkpointer rather than `agent.get_state_history`, which
+        resolves a `checkpoint_ns` by walking registered subgraphs: `task` invokes
+        subagents directly rather than as graph nodes, so the namespace has no
+        subgraph to resolve to.
+        """
+        subagent_content = "SUBAGENT_RESPONSE"
+        parent_model = _ScriptedChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "task",
+                            "args": {"description": "Do task", "subagent_type": "worker"},
+                            "id": "call_worker",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="Done."),
+            ]
+        )
+        subagent_model = _ScriptedChatModel(responses=[AIMessage(content=subagent_content)])
+        checkpointer = InMemorySaver()
+        agent = create_deep_agent(
+            model=parent_model,
+            checkpointer=checkpointer,
+            subagents=[
+                CompiledSubAgent(
+                    name="worker",
+                    description="Does work.",
+                    runnable=create_agent(model=subagent_model, name="worker"),
+                )
+            ],
+        )
+        config = {"configurable": {"thread_id": "subagent-history"}}
+
+        agent.invoke({"messages": [HumanMessage(content="Do something")]}, config)
+
+        subagent_namespace = next(
+            checkpoint.config["configurable"]["checkpoint_ns"]
+            for checkpoint in checkpointer.list(config)
+            if checkpoint.config["configurable"]["checkpoint_ns"].startswith("tools:")
+        )
+        history = [checkpoint for checkpoint in checkpointer.list(config) if checkpoint.config["configurable"]["checkpoint_ns"] == subagent_namespace]
+
+        assert history
+        assert any(
+            any(message.content == subagent_content for message in checkpoint.checkpoint["channel_values"].get("messages", []))
+            for checkpoint in history
+        )
+
+    def test_compiled_subagent_lc_agent_name_in_stream_metadata(self) -> None:
+        """lc_agent_name in streamed chunks must reflect the CompiledSubAgent's declared name.
+
+        Regression test for #2925: when a raw StateGraph (not created via create_agent)
+        is passed as a CompiledSubAgent, streamed chunks must carry the declared name in
+        metadata, not the parent agent's name.
+        """
+        subagent_content = "RAW_GRAPH_RESPONSE"
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do task", "subagent_type": "raw-worker"},
+                                "id": "call_raw_worker",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            ),
+            stream_delimiter="_",
+        )
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter([AIMessage(content=subagent_content)]),
+            stream_delimiter="_",
+        )
+
+        # Raw StateGraph — NOT created via create_agent, so no lc_agent_name pre-set.
+        builder = StateGraph(MessagesState)
+        builder.add_node("model", create_agent(model=subagent_chat_model))
+        builder.add_edge(START, "model")
+        raw_graph = builder.compile()
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            name="supervisor",
+            subagents=[CompiledSubAgent(name="raw-worker", description="Raw graph subagent.", runnable=raw_graph)],
+        )
+
+        seen_subagent_names: set[str | None] = set()
+
+        for _ns, stream_mode, data in parent_agent.stream(
+            {"messages": [HumanMessage(content="Do something")]},
+            stream_mode=["messages"],
+            subgraphs=True,
+            config={"configurable": {"thread_id": "test_raw_graph_lc_agent_name"}},
+        ):
+            if stream_mode == "messages":
+                message_chunk, metadata = data
+                if message_chunk.content:
+                    seen_subagent_names.add(metadata.get("lc_agent_name"))
+
+        assert "raw-worker" in seen_subagent_names, f"Expected 'raw-worker' in streamed lc_agent_name metadata, got: {seen_subagent_names}"
+
+    async def test_compiled_subagent_lc_agent_name_in_astream_metadata(self) -> None:
+        """Async variant of the #2925 streaming regression test.
+
+        The fix relies on `with_config` being symmetric across sync/async, but the
+        symptom in #2925 also shows up in `astream` — covering both paths guards
+        against an async-only regression.
+        """
+        subagent_content = "RAW_GRAPH_RESPONSE"
+
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do task", "subagent_type": "raw-worker"},
+                                "id": "call_raw_worker_async",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            ),
+            stream_delimiter="_",
+        )
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter([AIMessage(content=subagent_content)]),
+            stream_delimiter="_",
+        )
+
+        builder = StateGraph(MessagesState)
+        builder.add_node("model", create_agent(model=subagent_chat_model))
+        builder.add_edge(START, "model")
+        raw_graph = builder.compile()
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            name="supervisor",
+            subagents=[CompiledSubAgent(name="raw-worker", description="Raw graph subagent.", runnable=raw_graph)],
+        )
+
+        seen_subagent_names: set[str | None] = set()
+
+        async for _ns, stream_mode, data in parent_agent.astream(
+            {"messages": [HumanMessage(content="Do something")]},
+            stream_mode=["messages"],
+            subgraphs=True,
+            config={"configurable": {"thread_id": "test_raw_graph_lc_agent_name_async"}},
+        ):
+            if stream_mode == "messages":
+                message_chunk, metadata = data
+                if message_chunk.content:
+                    seen_subagent_names.add(metadata.get("lc_agent_name"))
+
+        assert "raw-worker" in seen_subagent_names, f"Expected 'raw-worker' in async streamed lc_agent_name metadata, got: {seen_subagent_names}"
+
+    def test_compiled_subagent_name_overrides_inner_runnable_name_in_stream(self) -> None:
+        """CompiledSubAgent.name takes precedence over the inner runnable's lc_agent_name in streamed chunks.
+
+        When the inner runnable was itself created via `create_agent(name=...)`, the
+        registered `CompiledSubAgent.name` is what the parent uses to reference the
+        subagent and what tracing consumers display. This precedence is verified at
+        the tool-runtime layer in `test_subagent_propagates_recursion_limit_to_tool_runtime`;
+        this test pins the same precedence in the streamed-chunk metadata surface
+        from #2925 so a future "fix" that swaps merge order can't silently regress it.
+        """
+        parent_chat_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do task", "subagent_type": "outer-name"},
+                                "id": "call_named_inner",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            ),
+            stream_delimiter="_",
+        )
+        subagent_chat_model = GenericFakeChatModel(
+            messages=iter([AIMessage(content="NAMED_INNER_RESPONSE")]),
+            stream_delimiter="_",
+        )
+
+        named_inner = create_agent(model=subagent_chat_model, name="inner-name")
+
+        parent_agent = create_deep_agent(
+            model=parent_chat_model,
+            checkpointer=InMemorySaver(),
+            name="supervisor",
+            subagents=[CompiledSubAgent(name="outer-name", description="Subagent with a different inner name.", runnable=named_inner)],
+        )
+
+        seen_subagent_names: set[str | None] = set()
+
+        for _ns, stream_mode, data in parent_agent.stream(
+            {"messages": [HumanMessage(content="Do something")]},
+            stream_mode=["messages"],
+            subgraphs=True,
+            config={"configurable": {"thread_id": "test_outer_name_wins"}},
+        ):
+            if stream_mode == "messages":
+                message_chunk, metadata = data
+                if message_chunk.content:
+                    seen_subagent_names.add(metadata.get("lc_agent_name"))
+
+        assert "outer-name" in seen_subagent_names, f"Expected 'outer-name' in streamed lc_agent_name metadata, got: {seen_subagent_names}"
+        assert "inner-name" not in seen_subagent_names, f"Inner runnable's lc_agent_name leaked into stream metadata: {seen_subagent_names}"
 
     def test_config_passed_to_runnable_lambda_subagent(self) -> None:
         """Test that config (including tags) is passed to a RunnableLambda subagent.
@@ -811,6 +2261,7 @@ class TestSubAgents:
         assert len(received_configs) > 0, "Lambda should have been invoked"
         assert all(t in received_configs[0].get("tags", []) for t in test_tags), f"Missing tags in config: {received_configs[0].get('tags')}"
 
+    @pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
     def test_context_passed_to_subagent_tool_runtime(self) -> None:
         """Test that context passed to main agent is available in subagent's ToolRuntime.context."""
         received_contexts: list[Any] = []
@@ -1046,10 +2497,10 @@ class TestSubAgents:
         This test verifies that:
         1. A subagent with SkillsMiddleware loads skills and populates skills_metadata in its state
         2. When the subagent completes, skills_metadata is NOT included in the parent's state
-        3. The PrivateStateAttr annotation correctly filters the field from invoke() output
+        3. The subagent's `OmitFromOutput` annotation filters the field from its `invoke()` output
 
-        This works because PrivateStateAttr (OmitFromSchema with output=True) tells LangGraph
-        to exclude the field from the output schema, which filters it from invoke() results.
+        `_EXCLUDED_STATE_KEYS` also strips the field from the task tool's state update, so a
+        subagent that does return it cannot write it into the parent.
         """
         # Set up filesystem backend with a skill
         backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=False)
@@ -1117,13 +2568,112 @@ class TestSubAgents:
 
         # Verify skills_metadata is NOT in the parent agent's final state
         assert "skills_metadata" not in result, (
-            "Parent agent state should not contain skills_metadata key (PrivateStateAttr should filter it from subagent output)"
+            "Parent agent state should not contain skills_metadata key (the subagent's output should not carry it)"
         )
 
         # Verify the subagent did return a response
         tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
         assert len(tool_messages) == 1
         assert "Subagent processed request" in tool_messages[0].content
+
+    def test_custom_subagent_loads_own_skills_not_parent_skills(self, tmp_path: Path) -> None:
+        """A non-forked subagent with its own `skills` sees those, not the parent's loaded skills."""
+        backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=False)
+        parent_skills_dir = tmp_path / "skills" / "parent"
+        worker_skills_dir = tmp_path / "skills" / "worker"
+        backend.upload_files(
+            [
+                (str(parent_skills_dir / "parent-skill" / "SKILL.md"), _make_skill_content("parent-skill", "Parent skill").encode("utf-8")),
+                (str(worker_skills_dir / "worker-skill" / "SKILL.md"), _make_skill_content("worker-skill", "Worker skill").encode("utf-8")),
+            ]
+        )
+        parent_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do the work", "subagent_type": "worker"},
+                                "id": "call_worker",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            )
+        )
+        worker_model = GenericFakeChatModel(messages=iter([AIMessage(content="Worker done.")]))
+
+        parent = create_deep_agent(
+            model=parent_model,
+            backend=backend,
+            skills=[str(parent_skills_dir)],
+            subagents=[
+                SubAgent(
+                    name="worker",
+                    description="A worker with its own skills",
+                    system_prompt="You are a worker.",
+                    model=worker_model,
+                    skills=[str(worker_skills_dir)],
+                )
+            ],
+        )
+
+        parent.invoke({"messages": [HumanMessage(content="Go")]})
+
+        worker_prompt = worker_model.call_history[0]["messages"][0].text
+        assert "worker-skill" in worker_prompt
+        assert "parent-skill" not in worker_prompt
+
+    def test_compiled_subagent_returning_skills_metadata_does_not_replace_parent_skills(self, tmp_path: Path) -> None:
+        """A compiled subagent whose result includes `skills_metadata` leaves the parent's loaded skills intact."""
+        backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=False)
+        skills_dir = tmp_path / "skills" / "parent"
+        backend.upload_files([(str(skills_dir / "parent-skill" / "SKILL.md"), _make_skill_content("parent-skill", "Parent skill").encode("utf-8"))])
+        raw_skill = SkillMetadata(
+            name="raw-skill",
+            description="Returned by the subagent",
+            path="/raw/SKILL.md",
+            license=None,
+            compatibility=None,
+            metadata={},
+            allowed_tools=[],
+        )
+        raw_subagent = RunnableLambda(lambda _: {"messages": [AIMessage(content="Raw done.")], "skills_metadata": [raw_skill]})
+        parent_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do the work", "subagent_type": "raw"},
+                                "id": "call_raw",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            )
+        )
+
+        parent = create_deep_agent(
+            model=parent_model,
+            backend=backend,
+            skills=[str(skills_dir)],
+            subagents=[CompiledSubAgent(name="raw", description="Returns skills metadata", runnable=raw_subagent)],
+        )
+
+        parent.invoke({"messages": [HumanMessage(content="Go")]})
+
+        final_parent_prompt = parent_model.call_history[-1]["messages"][0].text
+        assert "parent-skill" in final_parent_prompt
+        assert "raw-skill" not in final_parent_prompt
 
     def test_general_purpose_subagent_inherits_skills_from_main_agent(self, tmp_path: Path) -> None:
         """Test that the general-purpose subagent DOES inherit skills from main agent.
@@ -1550,44 +3100,265 @@ class TestSubAgents:
         subagent_state = captured_subagent_states[0]
         assert "skills_metadata" not in subagent_state, "Subagent without skills parameter should NOT have skills_metadata"
 
+    def test_general_purpose_subagent_override(self) -> None:
+        """Test that a general-purpose subagent spec overrides the default."""
+        override_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(content="Override response."),
+                ]
+            )
+        )
 
-class TestSubAgentMiddlewareValidation:
-    """Tests for SubAgentMiddleware initialization validation."""
+        parent_model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {
+                                    "description": "Do work",
+                                    "subagent_type": "general-purpose",
+                                },
+                                "id": "call_gp",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            )
+        )
 
-    def test_unknown_kwargs_raises_type_error(self) -> None:
-        """Test that passing unknown kwargs to SubAgentMiddleware raises TypeError.
+        agent = create_deep_agent(
+            model=parent_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                SubAgent(
+                    name="general-purpose",
+                    description="Override agent",
+                    system_prompt="You are the override.",
+                    model=override_model,
+                )
+            ],
+        )
 
-        This validates that deprecated_kwargs are properly validated and unknown
-        kwargs like 'fooofoobar' are caught and reported.
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="Do something")]},
+            config={"configurable": {"thread_id": "test_gp_override"}},
+        )
+
+        tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == "Override response."
+
+    def test_ls_agent_type_is_trace_only_metadata(self) -> None:
+        """`ls_agent_type` must reach LangSmith but not streamed callback metadata.
+
+        The task tool wraps each subagent invocation in a langsmith
+        `tracing_context` with `metadata={"ls_agent_type": "subagent"}` so
+        downstream LangSmith tracing can distinguish subagent runs from
+        root-agent runs. Because this metadata is set via langsmith's tracing
+        contextvar (not via RunnableConfig), it only reaches the
+        `LangChainTracer` — it is not added to the callback manager's
+        metadata and therefore does not leak into streamed callback events.
         """
-        with pytest.raises(TypeError, match=r"unexpected keyword argument.*fooofoobar"):
-            SubAgentMiddleware(
-                default_model="openai:gpt-4o",  # type: ignore[call-arg]
-                fooofoobar=2,  # type: ignore[call-arg]
+        # Root model: first call emits a task tool call that dispatches to the
+        # subagent; subsequent calls return a final response.
+        root_model = _ScriptedChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "task",
+                            "args": {
+                                "description": "Do some work",
+                                "subagent_type": "test-worker",
+                            },
+                            "id": "call_test_worker",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="Done."),
+            ]
+        )
+        subagent_model = _ScriptedChatModel(responses=[AIMessage(content="Subagent completed the task.")])
+
+        # Capture streamed callback metadata per-run.
+        captured_callbacks: list[dict[str, Any]] = []
+
+        class CaptureHandler(BaseCallbackHandler):
+            def on_chain_start(
+                self,
+                serialized: dict[str, Any],
+                inputs: dict[str, Any],
+                *,
+                run_id: str,
+                parent_run_id: str | None = None,
+                tags: list[str] | None = None,
+                metadata: dict[str, Any] | None = None,
+                **kwargs: Any,
+            ) -> None:
+                captured_callbacks.append(
+                    {
+                        "name": kwargs.get("name") or (serialized or {}).get("name"),
+                        "metadata": metadata or {},
+                    }
+                )
+
+        mock_session = MagicMock()
+        mock_client = Client(session=mock_session, api_key="test", auto_batch_tracing=False)
+
+        agent = create_deep_agent(
+            model=root_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                SubAgent(
+                    name="test-worker",
+                    description="A test worker subagent.",
+                    system_prompt="You are a test worker.",
+                    model=subagent_model,
+                )
+            ],
+        )
+
+        with tracing_context(client=mock_client, enabled=True):
+            agent.invoke(
+                {"messages": [HumanMessage(content="Please do some work")]},
+                config={
+                    "configurable": {"thread_id": "test_ls_agent_type"},
+                    "callbacks": [CaptureHandler()],
+                },
             )
 
-    def test_multiple_unknown_kwargs_reported(self) -> None:
-        """Test that multiple unknown kwargs are all reported in the error message."""
-        with pytest.raises(TypeError, match="unexpected keyword argument"):
-            SubAgentMiddleware(
-                default_model="openai:gpt-4o",  # type: ignore[call-arg]
-                unknown_arg_1=1,  # type: ignore[call-arg]
-                unknown_arg_2=2,  # type: ignore[call-arg]
+        # The subagent path must have run (otherwise the trace-only check below
+        # is trivially true).
+        subagent_callback = next((c for c in captured_callbacks if c["name"] == "test-worker"), None)
+        assert subagent_callback is not None, f"Expected a 'test-worker' subagent callback, got names: {[c['name'] for c in captured_callbacks]}"
+
+        # (1) ls_agent_type must not leak into any streamed callback metadata.
+        for captured in captured_callbacks:
+            assert "ls_agent_type" not in captured["metadata"], (
+                f"ls_agent_type leaked into callback metadata for run {captured['name']!r}: {captured['metadata']}"
             )
 
-    def test_valid_deprecated_kwargs_accepted(self) -> None:
-        """Test that valid deprecated kwargs don't raise TypeError."""
-        fake_model = GenericFakeChatModel(messages=iter([]))
+        # (2) ls_agent_type='subagent' must reach the LangSmith tracer.
+        posts: list[dict[str, Any]] = []
+        for call in mock_session.request.mock_calls:
+            if call.args and call.args[0] == "POST":
+                body = json.loads(call.kwargs["data"])
+                posts.extend(body.get("post", []) if "post" in body else [body])
 
-        # This should not raise TypeError, only emit a deprecation warning
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            SubAgentMiddleware(
-                default_model=fake_model,  # type: ignore[call-arg]
-                default_tools=[],  # type: ignore[call-arg]
+        subagent_tracer_metadatas = [
+            post.get("extra", {}).get("metadata", {})
+            for post in posts
+            if post.get("extra", {}).get("metadata", {}).get("ls_agent_type") == "subagent"
+        ]
+        assert subagent_tracer_metadatas, (
+            f"Expected at least one LangSmith post with ls_agent_type='subagent'. "
+            f"Got tracer metadatas: "
+            f"{[p.get('extra', {}).get('metadata', {}) for p in posts]}"
+        )
+
+    async def test_ls_agent_type_is_trace_only_metadata_async(self) -> None:
+        """Async variant of `test_ls_agent_type_is_trace_only_metadata`.
+
+        Exercises the async `atask` code path in `_build_task_tool` to
+        ensure the tracing-context tagging works identically for
+        `ainvoke`-driven subagent calls.
+        """
+        root_model = _ScriptedChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "task",
+                            "args": {
+                                "description": "Do some work",
+                                "subagent_type": "test-worker",
+                            },
+                            "id": "call_test_worker",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="Done."),
+            ]
+        )
+        subagent_model = _ScriptedChatModel(responses=[AIMessage(content="Subagent completed the task.")])
+
+        captured_callbacks: list[dict[str, Any]] = []
+
+        class CaptureHandler(BaseCallbackHandler):
+            def on_chain_start(
+                self,
+                serialized: dict[str, Any],
+                inputs: dict[str, Any],
+                *,
+                run_id: str,
+                parent_run_id: str | None = None,
+                tags: list[str] | None = None,
+                metadata: dict[str, Any] | None = None,
+                **kwargs: Any,
+            ) -> None:
+                captured_callbacks.append(
+                    {
+                        "name": kwargs.get("name") or (serialized or {}).get("name"),
+                        "metadata": metadata or {},
+                    }
+                )
+
+        mock_session = MagicMock()
+        mock_client = Client(session=mock_session, api_key="test", auto_batch_tracing=False)
+
+        agent = create_deep_agent(
+            model=root_model,
+            checkpointer=InMemorySaver(),
+            subagents=[
+                SubAgent(
+                    name="test-worker",
+                    description="A test worker subagent.",
+                    system_prompt="You are a test worker.",
+                    model=subagent_model,
+                )
+            ],
+        )
+
+        with tracing_context(client=mock_client, enabled=True):
+            await agent.ainvoke(
+                {"messages": [HumanMessage(content="Please do some work")]},
+                config={
+                    "configurable": {"thread_id": "test_ls_agent_type_async"},
+                    "callbacks": [CaptureHandler()],
+                },
             )
 
-        # Should have received deprecation warning but no TypeError
-        assert len(w) == 1
-        assert issubclass(w[0].category, DeprecationWarning)
-        assert "deprecated" in str(w[0].message).lower()
+        subagent_callback = next((c for c in captured_callbacks if c["name"] == "test-worker"), None)
+        assert subagent_callback is not None, f"Expected a 'test-worker' subagent callback, got names: {[c['name'] for c in captured_callbacks]}"
+
+        for captured in captured_callbacks:
+            assert "ls_agent_type" not in captured["metadata"], (
+                f"ls_agent_type leaked into callback metadata for run {captured['name']!r}: {captured['metadata']}"
+            )
+
+        posts: list[dict[str, Any]] = []
+        for call in mock_session.request.mock_calls:
+            if call.args and call.args[0] == "POST":
+                body = json.loads(call.kwargs["data"])
+                posts.extend(body.get("post", []) if "post" in body else [body])
+
+        subagent_tracer_metadatas = [
+            post.get("extra", {}).get("metadata", {})
+            for post in posts
+            if post.get("extra", {}).get("metadata", {}).get("ls_agent_type") == "subagent"
+        ]
+        assert subagent_tracer_metadatas, (
+            f"Expected at least one LangSmith post with ls_agent_type='subagent'. "
+            f"Got tracer metadatas: "
+            f"{[p.get('extra', {}).get('metadata', {}) for p in posts]}"
+        )

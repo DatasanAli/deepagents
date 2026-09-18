@@ -15,7 +15,6 @@ from deepagents.backends import CompositeBackend, LocalShellBackend, StateBacken
 from dotenv import load_dotenv
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph.state import Checkpointer, CompiledStateGraph
-from langgraph.prebuilt import ToolRuntime
 
 from deepagents_acp.server import AgentServerACP, AgentSessionContext
 from examples.local_context import LocalContextMiddleware
@@ -50,33 +49,32 @@ async def _serve_example_agent() -> None:
         _root_dir = context.cwd
         interrupt_config = _get_interrupt_config(context.mode)
 
-        def create_backend(tr: ToolRuntime | None = None) -> CompositeBackend:
-            ephemeral_backend = StateBackend(tr) if tr is not None else None
-            shell_env = os.environ.copy()
+        ephemeral_backend = StateBackend()
+        shell_env = os.environ.copy()
 
-            # Use CLIShellBackend for filesystem + shell execution.
-            # Provides `execute` tool via FilesystemMiddleware with per-command
-            # timeout support.
-            shell_backend = LocalShellBackend(
-                root_dir=_root_dir,
-                inherit_env=True,
-                env=shell_env,
-            )
-            return CompositeBackend(
-                default=shell_backend,
-                routes={
-                    "/memories/": ephemeral_backend,
-                    "/conversation_history/": ephemeral_backend,
-                }
-                if ephemeral_backend is not None
-                else {},
-            )
+        # Use CLIShellBackend for filesystem + shell execution.
+        # Provides `execute` tool via FilesystemMiddleware with per-command
+        # timeout support.
+        shell_backend = LocalShellBackend(
+            root_dir=_root_dir,
+            inherit_env=True,
+            env=shell_env,
+        )
+        backend = CompositeBackend(
+            default=shell_backend,
+            routes={
+                "/memories/": ephemeral_backend,
+                "/conversation_history/": ephemeral_backend,
+            },
+        )
 
         return create_deep_agent(
+            # Falls back to Deep Agent default model if not provided
+            model=context.model,
             checkpointer=checkpointer,
-            backend=create_backend,
+            backend=backend,
             interrupt_on=interrupt_config,
-            middleware=[LocalContextMiddleware(backend=create_backend())],
+            middleware=[LocalContextMiddleware(backend=backend)],
         )
 
     modes = SessionModeState(
@@ -100,7 +98,27 @@ async def _serve_example_agent() -> None:
         ],
     )
 
-    acp_agent = AgentServerACP(agent=build_agent, modes=modes)
+    # Define available models for dynamic switching
+    baseten_models = [
+        {"value": "baseten:moonshotai/Kimi-K2.7-Code", "name": "Kimi-K2.7-Code"},
+        {"value": "baseten:zai-org/GLM-5.2", "name": "GLM-5.2"},
+    ]
+    anthropic_models = [
+        {"value": "anthropic:claude-fable-5-1", "name": "Claude Fable 5.1"},
+        {"value": "anthropic:claude-opus-5", "name": "Claude Opus 5"},
+        {"value": "anthropic:claude-sonnet-5", "name": "Claude Sonnet 5"},
+        {"value": "anthropic:claude-haiku-4-5", "name": "Claude Haiku 4.5"},
+    ]
+    openai_models = [
+        {"value": "openai:gpt-6-astra", "name": "GPT-6-Astra"},
+        {"value": "openai:gpt-5.6-sol", "name": "GPT-5.6-Sol"},
+        {"value": "openai:gpt-5.6-terra", "name": "GPT-5.6-Terra"},
+        {"value": "openai:gpt-5.6-luna", "name": "GPT-5.6-Luna"},
+        {"value": "openai:gpt-5.5", "name": "GPT-5.5"},
+    ]
+    models = baseten_models + anthropic_models + openai_models
+
+    acp_agent = AgentServerACP(agent=build_agent, modes=modes, models=models)
     await run_acp_agent(acp_agent)
 
 

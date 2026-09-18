@@ -6,8 +6,8 @@ This module tests the core file operations implemented in BaseSandbox:
 - read(): Read file contents with line numbers
 - edit(): String replacement in files
 - ls_info(): List directory contents
-- grep_raw(): Search for patterns
-- glob_info(): Pattern matching for files
+- grep(): Search for patterns
+- glob(): Pattern matching for files
 
 These tests use a LocalSubprocessSandbox that implements BaseSandbox
 and executes commands on the local machine using subprocess.
@@ -20,14 +20,31 @@ Linting exceptions:
 
 import os
 import re
+import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 import pytest
+from langchain.tools import ToolRuntime
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool
 
-from deepagents.backends.protocol import EditResult, ExecuteResponse, FileInfo, GrepMatch, WriteResult
-from deepagents.backends.sandbox import BaseSandbox
+from deepagents.backends import CompositeBackend
+from deepagents.backends.filesystem import _map_exception_to_standard_error
+from deepagents.backends.protocol import (
+    EditResult,
+    ExecuteResponse,
+    FileDownloadResponse,
+    FileUploadResponse,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
+    WriteResult,
+)
+from deepagents.backends.sandbox import _EDIT_INLINE_MAX_BYTES, BaseSandbox
+from deepagents.middleware.filesystem import FilesystemMiddleware
 
 # Skip all tests in this module unless RUN_SANDBOX_TESTS=true
 pytestmark = pytest.mark.skipif(
@@ -46,6 +63,8 @@ class LocalSubprocessSandbox(BaseSandbox):
         self._id = "local-subprocess-sandbox"
         self._virtual_root = VIRTUAL_SANDBOX_ROOT
         self._real_root = self._virtual_root
+        # Real host shell, so capture-at-source (opt-in, default off) is supported.
+        self.enable_capture_offload = True
 
     def set_real_root(self, real_root: str) -> None:
         """Set the on-disk directory used for test file operations."""
@@ -55,7 +74,9 @@ class LocalSubprocessSandbox(BaseSandbox):
         """Map virtual sandbox paths in commands to a real test directory."""
         if self._real_root == self._virtual_root:
             return command
-        return re.sub(r"/tmp/+test_sandbox_ops", self._real_root, command)
+        # Use a lambda replacement so that Windows paths (containing `\`) in
+        # `self._real_root` are not interpreted as regex backreferences.
+        return re.sub(r"/tmp/+test_sandbox_ops", lambda _: self._real_root, command)
 
     def _translate_output_paths(self, output: str) -> str:
         """Map real test directory paths back to the virtual sandbox path."""
@@ -67,7 +88,8 @@ class LocalSubprocessSandbox(BaseSandbox):
         """Translate a virtual test path to its real on-disk location."""
         if self._real_root == self._virtual_root:
             return path
-        return re.sub(r"/tmp/+test_sandbox_ops", self._real_root, path)
+        # See `_translate_command_paths` for why a lambda is used.
+        return re.sub(r"/tmp/+test_sandbox_ops", lambda _: self._real_root, path)
 
     def _to_virtual_path(self, value: str) -> str:
         """Translate a real on-disk path back to the virtual test path."""
@@ -120,17 +142,24 @@ class LocalSubprocessSandbox(BaseSandbox):
                 truncated=False,
             )
 
-    def ls_info(self, path: str) -> list[FileInfo]:
+    def ls(self, path: str) -> LsResult:
         """List files while preserving virtual-path expectations in tests."""
-        results = super().ls_info(self._to_real_path(path))
-        for entry in results:
-            entry["path"] = self._to_virtual_path(entry["path"])
-        return results
+        result = super().ls(self._to_real_path(path))
+        if result.entries is not None:
+            for entry in result.entries:
+                entry["path"] = self._to_virtual_path(entry["path"])
+        if result.error is not None:
+            result.error = self._to_virtual_path(result.error)
+        return result
 
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> str:
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         """Read file content from the mapped real path."""
-        output = super().read(self._to_real_path(file_path), offset=offset, limit=limit)
-        return self._to_virtual_path(output)
+        result = super().read(self._to_real_path(file_path), offset=offset, limit=limit)
+        if result.error is not None:
+            result.error = self._to_virtual_path(result.error)
+        if result.file_data is not None:
+            result.file_data = {**result.file_data, "content": self._to_virtual_path(result.file_data["content"])}
+        return result
 
     def write(self, file_path: str, content: str) -> WriteResult:
         """Write file content to the mapped real path."""
@@ -161,32 +190,61 @@ class LocalSubprocessSandbox(BaseSandbox):
             result.error = self._to_virtual_path(result.error)
         return result
 
-    def grep_raw(self, pattern: str, path: str | None = None, glob: str | None = None) -> list[GrepMatch] | str:
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None) -> GrepResult:
         """Run grep against mapped real paths and return virtual paths."""
         mapped_path = self._to_real_path(path) if path is not None else None
-        result = super().grep_raw(pattern, path=mapped_path, glob=glob)
-        if isinstance(result, str):
-            return self._to_virtual_path(result)
-        for match in result:
-            match["path"] = self._to_virtual_path(match["path"])
+        result = super().grep(pattern, path=mapped_path, glob=glob)
+        if result.error is not None:
+            result.error = self._to_virtual_path(result.error)
+        if result.matches is not None:
+            for match in result.matches:
+                match["path"] = self._to_virtual_path(match["path"])
         return result
 
-    def glob_info(self, pattern: str, path: str = "/") -> list[FileInfo]:
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         """Run glob against mapped real paths."""
-        return super().glob_info(pattern, path=self._to_real_path(path))
+        mapped_path = self._to_real_path(path) if path is not None else None
+        result = super().glob(pattern, path=mapped_path)
+        if result.error is not None:
+            result.error = self._to_virtual_path(result.error)
+        if result.matches is not None:
+            for match in result.matches:
+                match["path"] = self._to_virtual_path(match["path"])
+        return result
 
     @property
     def id(self) -> str:
         """Unique identifier for the sandbox backend."""
         return self._id
 
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list:
-        """Upload files (not needed for local filesystem sandbox)."""
-        return []
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        """Write files to the local filesystem."""
+        results: list[FileUploadResponse] = []
+        for path, data in files:
+            try:
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_bytes(data)
+                results.append(FileUploadResponse(path=path, error=None))
+            except Exception as exc:
+                error = _map_exception_to_standard_error(exc)
+                if error is None:
+                    raise
+                results.append(FileUploadResponse(path=path, error=error))
+        return results
 
-    def download_files(self, paths: list[str]) -> list:
-        """Download files (not needed for local filesystem sandbox)."""
-        return []
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        """Read files from the local filesystem."""
+        results: list[FileDownloadResponse] = []
+        for real_path in paths:
+            try:
+                content = Path(real_path).read_bytes()
+                results.append(FileDownloadResponse(path=real_path, content=content, error=None))
+            except Exception as exc:
+                error = _map_exception_to_standard_error(exc)
+                if error is None:
+                    raise
+                results.append(FileDownloadResponse(path=real_path, content=None, error=error))
+        return results
 
 
 class TestLocalSandboxOperations:
@@ -230,20 +288,19 @@ class TestLocalSandboxOperations:
         exec_result = sandbox.execute(f"cat {test_path}")
         assert exec_result.output.strip() == content
 
-    def test_write_existing_file_fails(self, sandbox: LocalSubprocessSandbox) -> None:
-        """Test that writing to an existing file returns an error."""
+    def test_write_existing_file_overwrites(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Test that writing to an existing file overwrites it."""
         test_path = "/tmp/test_sandbox_ops/existing.txt"
         # Create file first
         sandbox.write(test_path, "First content")
 
-        # Try to write again
+        # Write again should overwrite
         result = sandbox.write(test_path, "Second content")
 
-        assert result.error is not None
-        assert "already exists" in result.error.lower()
-        # Verify original content unchanged
+        assert result.error is None
+        # Verify new content
         exec_result = sandbox.execute(f"cat {test_path}")
-        assert exec_result.output.strip() == "First content"
+        assert exec_result.output.strip() == "Second content"
 
     def test_write_special_characters(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test writing content with special characters and escape sequences."""
@@ -339,12 +396,10 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path)
 
-        assert "Error:" not in result
-        # Should have line numbers
-        assert "1\t" in result or "     1\t" in result
-        assert "Line 1" in result
-        assert "Line 2" in result
-        assert "Line 3" in result
+        assert result.error is None
+        content = result.file_data["content"]
+        # Backend returns raw content; line-number formatting is applied by middleware
+        assert content == "Line 1\nLine 2\nLine 3"
 
     def test_read_nonexistent_file(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a file that doesn't exist."""
@@ -352,8 +407,32 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path)
 
-        assert "Error:" in result
-        assert "not found" in result.lower()
+        assert result.error is not None
+        assert "not_found" in result.error.lower() or "not found" in result.error.lower()
+
+    def test_read_permission_denied(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Read on a chmod 000 file must surface permission_denied, not crash."""
+        test_path = "/tmp/test_sandbox_ops/locked_read.txt"
+        sandbox.write(test_path, "secret")
+        sandbox.execute(f"chmod 000 {test_path}")
+        try:
+            result = sandbox.read(test_path)
+            assert result.file_data is None
+            assert result.error is not None
+            assert "permission_denied" in result.error
+        finally:
+            sandbox.execute(f"chmod {stat.S_IRUSR | stat.S_IWUSR:o} {test_path}")
+
+    def test_read_directory_path(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Read on a directory must surface not_a_file, not crash."""
+        base_dir = "/tmp/test_sandbox_ops/read_dir_target"
+        sandbox.execute(f"mkdir -p {base_dir}")
+
+        result = sandbox.read(base_dir)
+
+        assert result.file_data is None
+        assert result.error is not None
+        assert "not_a_file" in result.error
 
     def test_read_empty_file(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading an empty file."""
@@ -363,7 +442,9 @@ class TestLocalSandboxOperations:
         result = sandbox.read(test_path)
 
         # Empty files should return a system reminder
-        assert "empty" in result.lower() or result.strip() == ""
+        assert result.error is None
+        content = result.file_data["content"]
+        assert "empty" in content.lower() or content.strip() == ""
 
     def test_read_with_offset(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a file with offset parameter."""
@@ -373,9 +454,11 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path, offset=5)
 
+        assert result.error is None
+        content = result.file_data["content"]
         # Should start from line 6 (offset=5 means skip first 5 lines)
-        assert "Row_6_content" in result
-        assert "Row_1_content" not in result
+        assert "Row_6_content" in content
+        assert "Row_1_content" not in content
 
     def test_read_with_limit(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a file with limit parameter."""
@@ -385,10 +468,12 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path, offset=0, limit=5)
 
+        assert result.error is None
+        content = result.file_data["content"]
         # Should only have first 5 lines
-        assert "Row_1_content" in result
-        assert "Row_5_content" in result
-        assert "Row_6_content" not in result
+        assert "Row_1_content" in content
+        assert "Row_5_content" in content
+        assert "Row_6_content" not in content
 
     def test_read_with_offset_and_limit(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a file with both offset and limit."""
@@ -398,11 +483,13 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path, offset=10, limit=5)
 
+        assert result.error is None
+        content = result.file_data["content"]
         # Should have lines 11-15
-        assert "Row_11_content" in result
-        assert "Row_15_content" in result
-        assert "Row_10_content" not in result
-        assert "Row_16_content" not in result
+        assert "Row_11_content" in content
+        assert "Row_15_content" in content
+        assert "Row_10_content" not in content
+        assert "Row_16_content" not in content
 
     def test_read_unicode_content(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a file with unicode content."""
@@ -412,10 +499,11 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path)
 
-        assert "Error:" not in result
-        assert "👋" in result
-        assert "世界" in result
-        assert "Привет" in result
+        assert result.error is None
+        content = result.file_data["content"]
+        assert "👋" in content
+        assert "世界" in content
+        assert "Привет" in content
 
     def test_read_file_with_very_long_lines(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a file with lines longer than 2000 characters."""
@@ -428,8 +516,9 @@ class TestLocalSandboxOperations:
         result = sandbox.read(test_path)
 
         # Should still read successfully (implementation may truncate)
-        assert "Error:" not in result
-        assert "Short line" in result
+        assert result.error is None
+        content = result.file_data["content"]
+        assert "Short line" in content
 
     def test_read_with_zero_limit(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading with limit=0 returns nothing."""
@@ -440,7 +529,8 @@ class TestLocalSandboxOperations:
         result = sandbox.read(test_path, offset=0, limit=0)
 
         # Should return empty or no content lines
-        assert "Line 1" not in result or result.strip() == ""
+        content = result.file_data["content"] if result.file_data else ""
+        assert "Line 1" not in content or content.strip() == ""
 
     def test_read_offset_beyond_file_length(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading with offset beyond the file length."""
@@ -450,11 +540,12 @@ class TestLocalSandboxOperations:
 
         result = sandbox.read(test_path, offset=100, limit=10)
 
-        # Should return empty result (no lines to read)
-        # Check that there's no actual content (only possible header/formatting)
-        assert "Line 1" not in result
-        assert "Line 2" not in result
-        assert "Line 3" not in result
+        # Should return empty result or error (no lines to read)
+        content = result.file_data["content"] if result.file_data else ""
+        error = result.error or ""
+        assert "Line 1" not in content and "Line 1" not in error
+        assert "Line 2" not in content and "Line 2" not in error
+        assert "Line 3" not in content and "Line 3" not in error
 
     def test_read_offset_at_exact_file_length(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading with offset exactly at file length."""
@@ -465,8 +556,10 @@ class TestLocalSandboxOperations:
         result = sandbox.read(test_path, offset=5, limit=10)
 
         # Should return empty (offset=5 means skip first 5 lines)
-        assert "Line 1" not in result
-        assert "Line 5" not in result
+        content = result.file_data["content"] if result.file_data else ""
+        error = result.error or ""
+        assert "Line 1" not in content and "Line 1" not in error
+        assert "Line 5" not in content and "Line 5" not in error
 
     def test_read_very_large_file_in_chunks(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test reading a large file in chunks using offset and limit."""
@@ -476,21 +569,27 @@ class TestLocalSandboxOperations:
         sandbox.write(test_path, content)
 
         # Read first chunk
-        chunk1 = sandbox.read(test_path, offset=0, limit=100)
-        assert "Line_0000_content" in chunk1
-        assert "Line_0099_content" in chunk1
-        assert "Line_0100_content" not in chunk1
+        r1 = sandbox.read(test_path, offset=0, limit=100)
+        assert r1.error is None
+        c1 = r1.file_data["content"]
+        assert "Line_0000_content" in c1
+        assert "Line_0099_content" in c1
+        assert "Line_0100_content" not in c1
 
         # Read middle chunk
-        chunk2 = sandbox.read(test_path, offset=500, limit=100)
-        assert "Line_0500_content" in chunk2
-        assert "Line_0599_content" in chunk2
-        assert "Line_0499_content" not in chunk2
+        r2 = sandbox.read(test_path, offset=500, limit=100)
+        assert r2.error is None
+        c2 = r2.file_data["content"]
+        assert "Line_0500_content" in c2
+        assert "Line_0599_content" in c2
+        assert "Line_0499_content" not in c2
 
         # Read last chunk
-        chunk3 = sandbox.read(test_path, offset=900, limit=100)
-        assert "Line_0900_content" in chunk3
-        assert "Line_0999_content" in chunk3
+        r3 = sandbox.read(test_path, offset=900, limit=100)
+        assert r3.error is None
+        c3 = r3.file_data["content"]
+        assert "Line_0900_content" in c3
+        assert "Line_0999_content" in c3
 
     # ==================== edit() tests ====================
 
@@ -505,7 +604,9 @@ class TestLocalSandboxOperations:
         assert result.error is None
         assert result.occurrences == 1
         # Verify change
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "Farewell world" in file_content
         assert "Goodbye" not in file_content
 
@@ -520,7 +621,9 @@ class TestLocalSandboxOperations:
         assert result.error is not None
         assert "multiple times" in result.error.lower()
         # Verify file unchanged
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "apple" in file_content
         assert "pear" not in file_content
 
@@ -535,7 +638,9 @@ class TestLocalSandboxOperations:
         assert result.error is None
         assert result.occurrences == 3
         # Verify all replaced
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "apple" not in file_content
         assert file_content.count("pear") == 3
 
@@ -557,7 +662,19 @@ class TestLocalSandboxOperations:
         result = sandbox.edit(test_path, "old", "new")
 
         assert result.error is not None
-        assert "not found" in result.error.lower()
+        assert "not_found" in result.error.lower() or "not found" in result.error.lower()
+
+    def test_edit_permission_denied(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Edit on a chmod 000 file must surface permission_denied, not crash."""
+        test_path = "/tmp/test_sandbox_ops/locked_edit.txt"
+        sandbox.write(test_path, "Hello world")
+        sandbox.execute(f"chmod 000 {test_path}")
+        try:
+            result = sandbox.edit(test_path, "Hello", "Goodbye")
+            assert result.error is not None
+            assert "permission" in result.error.lower()
+        finally:
+            sandbox.execute(f"chmod {stat.S_IRUSR | stat.S_IWUSR:o} {test_path}")
 
     def test_edit_special_characters(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test editing with special characters and regex metacharacters."""
@@ -574,7 +691,9 @@ class TestLocalSandboxOperations:
         assert result.error is None
 
         # Verify changes
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "$200.00" in file_content
         assert "[0-9]+" in file_content
 
@@ -590,7 +709,9 @@ class TestLocalSandboxOperations:
         assert result.error is None
         assert result.occurrences == 1
         # Verify the replacement worked correctly
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "Combined" in file_content
         assert "Line 3" in file_content
         assert "Line 1" not in file_content
@@ -605,7 +726,9 @@ class TestLocalSandboxOperations:
 
         assert result.error is None
         assert result.occurrences == 1
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "Keep this" in file_content
         assert "Keep this too" in file_content
         assert "Delete this part" not in file_content
@@ -621,7 +744,9 @@ class TestLocalSandboxOperations:
         # Should succeed with 1 occurrence
         assert result.error is None
         assert result.occurrences == 1
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "Same text" in file_content
 
     def test_edit_unicode_content(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -634,7 +759,9 @@ class TestLocalSandboxOperations:
 
         assert result.error is None
         assert result.occurrences == 1
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "🌍" in file_content
         assert "👋" not in file_content
 
@@ -648,7 +775,9 @@ class TestLocalSandboxOperations:
 
         assert result.error is None
         assert result.occurrences == 1
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "Line1 Line2" in file_content
 
     def test_edit_with_very_long_strings(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -663,7 +792,9 @@ class TestLocalSandboxOperations:
 
         assert result.error is None
         assert result.occurrences == 1
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "y" * 100 in file_content  # Check partial presence
         assert "x" * 100 not in file_content
 
@@ -676,7 +807,9 @@ class TestLocalSandboxOperations:
         result = sandbox.edit(test_path, "Line 2", "Modified Line 2")
 
         assert result.error is None
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "Line 1" in file_content
         assert "Modified Line 2" in file_content
         assert "Line 3" in file_content
@@ -691,9 +824,200 @@ class TestLocalSandboxOperations:
 
         assert result.error is None
         assert result.occurrences == 1
-        file_content = sandbox.read(test_path)
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        file_content = read_result.file_data["content"]
         assert "red cat" in file_content
         assert "The quick red cat jumps" in file_content
+
+    # ==================== CRLF handling (issue #2880) ====================
+
+    @staticmethod
+    def _place_raw(sandbox: "LocalSubprocessSandbox", virtual_path: str, raw: bytes) -> None:
+        """Write raw bytes to the real path behind a virtual sandbox path.
+
+        Bypasses `write()` so tests can seed files with CRLF byte sequences
+        exactly as they would exist on disk (e.g. templates edited on
+        Windows or shipped via npm without `.gitattributes`).
+        """
+        real = Path(sandbox._to_real_path(virtual_path))
+        real.parent.mkdir(parents=True, exist_ok=True)
+        real.write_bytes(raw)
+
+    @staticmethod
+    def _read_raw(sandbox: "LocalSubprocessSandbox", virtual_path: str) -> bytes:
+        """Read raw bytes from the real path behind a virtual sandbox path."""
+        return Path(sandbox._to_real_path(virtual_path)).read_bytes()
+
+    def test_edit_crlf_file_lf_old_string_inline(self, sandbox: LocalSubprocessSandbox) -> None:
+        """CRLF file + LF `old_string` (as the LLM sees it via read_file) should match.
+
+        `read()` normalizes CRLF to LF for the LLM, so `old_string` arrives
+        LF-only. The edit template reads raw bytes, so without CRLF-aware
+        matching the replacement deterministically fails.
+        """
+        path = "/tmp/test_sandbox_ops/crlf_inline.txt"
+        self._place_raw(sandbox, path, b"line1\r\nline2\r\nline3\r\n")
+
+        result = sandbox.edit(path, "line1\nline2", "REPLACED")
+
+        assert result.error is None
+        assert result.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"REPLACED\r\nline3\r\n"
+
+    def test_edit_crlf_file_preserves_line_endings_on_new_string(self, sandbox: LocalSubprocessSandbox) -> None:
+        """`new_string` LF content should be written as CRLF on a CRLF file."""
+        path = "/tmp/test_sandbox_ops/crlf_new_string.txt"
+        self._place_raw(sandbox, path, b"a\r\nb\r\nc\r\n")
+
+        result = sandbox.edit(path, "a\nb", "x\ny\nz")
+
+        assert result.error is None
+        assert result.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"x\r\ny\r\nz\r\nc\r\n"
+
+    def test_edit_lf_file_remains_lf(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Pure-LF file with LF `old_string` should still work and stay LF."""
+        path = "/tmp/test_sandbox_ops/lf_regression.txt"
+        self._place_raw(sandbox, path, b"alpha\nbeta\ngamma\n")
+
+        result = sandbox.edit(path, "alpha\nbeta", "one\ntwo")
+
+        assert result.error is None
+        assert result.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"one\ntwo\ngamma\n"
+
+    def test_edit_mixed_endings_lf_section(self, sandbox: LocalSubprocessSandbox) -> None:
+        """File with mixed endings: edits in an LF section stay LF."""
+        path = "/tmp/test_sandbox_ops/mixed_lf_section.txt"
+        self._place_raw(sandbox, path, b"lf1\nlf2\nlf3\ncrlf1\r\ncrlf2\r\n")
+
+        result = sandbox.edit(path, "lf1\nlf2", "LF_REPLACED")
+
+        assert result.error is None
+        assert result.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"LF_REPLACED\nlf3\ncrlf1\r\ncrlf2\r\n"
+
+    def test_edit_mixed_endings_crlf_section(self, sandbox: LocalSubprocessSandbox) -> None:
+        """File with mixed endings: edits in a CRLF section stay CRLF."""
+        path = "/tmp/test_sandbox_ops/mixed_crlf_section.txt"
+        self._place_raw(sandbox, path, b"lf1\nlf2\ncrlf1\r\ncrlf2\r\ncrlf3\r\n")
+
+        result = sandbox.edit(path, "crlf1\ncrlf2", "CRLF_REPLACED")
+
+        assert result.error is None
+        assert result.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"lf1\nlf2\nCRLF_REPLACED\r\ncrlf3\r\n"
+
+    def test_edit_crlf_genuine_string_not_found_still_surfaces(self, sandbox: LocalSubprocessSandbox) -> None:
+        """If no CRLF/LF variant matches, `string_not_found` must still surface."""
+        path = "/tmp/test_sandbox_ops/crlf_missing.txt"
+        self._place_raw(sandbox, path, b"alpha\r\nbeta\r\n")
+
+        result = sandbox.edit(path, "definitely not present", "x")
+
+        assert result.error is not None
+        assert "not found" in result.error.lower()
+        assert self._read_raw(sandbox, path) == b"alpha\r\nbeta\r\n"
+
+    def test_edit_crlf_replace_all(self, sandbox: LocalSubprocessSandbox) -> None:
+        """`replace_all=True` on a CRLF file should match and count every occurrence."""
+        path = "/tmp/test_sandbox_ops/crlf_replace_all.txt"
+        self._place_raw(sandbox, path, b"foo\r\nbar\r\nfoo\r\nbaz\r\n")
+
+        result = sandbox.edit(path, "foo", "X", replace_all=True)
+
+        assert result.error is None
+        assert result.occurrences == 2
+        assert self._read_raw(sandbox, path) == b"X\r\nbar\r\nX\r\nbaz\r\n"
+
+    def test_edit_crlf_roundtrip_after_read(self, sandbox: LocalSubprocessSandbox) -> None:
+        """End-to-end: read normalizes CRLF→LF, LLM uses that for old_string, edit preserves CRLF."""
+        path = "/tmp/test_sandbox_ops/crlf_roundtrip.txt"
+        self._place_raw(sandbox, path, b"## Summary\r\n\r\nHuman: hi\r\nAI: hello\r\n")
+
+        read_result = sandbox.read(path)
+        assert read_result.error is None
+        llm_view = read_result.file_data["content"]
+        # `read()` only shows LF to the LLM (sandbox.py:259 `newline=None`).
+        assert "\r" not in llm_view
+
+        result = sandbox.edit(path, "Human: hi\nAI: hello", "Human: bye\nAI: see you")
+
+        assert result.error is None
+        assert result.occurrences == 1
+        # On-disk bytes must still be CRLF — style preserved.
+        raw = self._read_raw(sandbox, path)
+        assert b"\r\n" in raw
+        assert b"Human: bye\r\nAI: see you\r\n" in raw
+
+    def test_edit_crlf_file_lf_old_string_upload_path(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Same asymmetry exists in `_EDIT_TMPFILE_TEMPLATE` for large payloads."""
+        path = "/tmp/test_sandbox_ops/crlf_upload.txt"
+        # Build old/new strings larger than the inline threshold so the upload
+        # path is exercised; embed a CRLF-containing marker for the LLM's LF view.
+        marker_lf = "a\nb\nc"
+        filler = "x" * (_EDIT_INLINE_MAX_BYTES + 100)
+        old_lf = f"{marker_lf}\n{filler}"
+        new_lf = f"REPLACED\n{filler}"
+
+        marker_crlf = marker_lf.replace("\n", "\r\n")
+        file_bytes = f"prefix\r\n{marker_crlf}\r\n{filler}\r\nsuffix\r\n".encode()
+        self._place_raw(sandbox, path, file_bytes)
+
+        result = sandbox.edit(path, old_lf, new_lf)
+
+        assert result.error is None
+        assert result.occurrences == 1
+        raw = self._read_raw(sandbox, path)
+        # The filler block is CRLF-ending in the file — the written new_string
+        # should match that style.
+        assert b"REPLACED\r\n" in raw
+        assert raw.startswith(b"prefix\r\n")
+
+    def test_edit_crlf_multiple_occurrences_without_replace_all(self, sandbox: LocalSubprocessSandbox) -> None:
+        """`multiple_occurrences` still surfaces when the matched CRLF variant hits >1."""
+        path = "/tmp/test_sandbox_ops/crlf_multi.txt"
+        self._place_raw(sandbox, path, b"foo\r\nbar\r\nfoo\r\nbaz\r\n")
+
+        result = sandbox.edit(path, "foo\n", "X\n")
+
+        assert result.error is not None
+        assert "multiple times" in result.error.lower()
+        # File untouched.
+        assert self._read_raw(sandbox, path) == b"foo\r\nbar\r\nfoo\r\nbaz\r\n"
+
+    def test_edit_mixed_endings_replace_all_is_non_atomic(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Pins current contract: `replace_all` only replaces in the first matching style.
+
+        On a mixed-ending file, the match-driven loop picks the first variant
+        with count >= 1 and breaks. `replace_all` then only touches occurrences
+        in that style. A second `edit()` call converges on the remaining
+        occurrences in the other style. This test pins that behavior so any
+        future change to make `replace_all` cross-style is deliberate.
+        """
+        path = "/tmp/test_sandbox_ops/mixed_replace_all.txt"
+        self._place_raw(sandbox, path, b"foo\nbar\nfoo\r\nbaz\r\n")
+
+        first = sandbox.edit(path, "foo", "X", replace_all=True)
+        assert first.error is None
+        # "foo" has no newlines; the as-is variant matches both occurrences.
+        assert first.occurrences == 2
+        assert self._read_raw(sandbox, path) == b"X\nbar\nX\r\nbaz\r\n"
+
+        # A newline-spanning old_string *does* split across styles.
+        self._place_raw(sandbox, path, b"hit\nnext\nhit\r\nnext\r\n")
+        second = sandbox.edit(path, "hit\nnext", "Y", replace_all=True)
+        assert second.error is None
+        # Only the LF-style occurrence is replaced on this call.
+        assert second.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"Y\nhit\r\nnext\r\n"
+
+        # A follow-up edit catches the CRLF-style occurrence.
+        third = sandbox.edit(path, "hit\nnext", "Y", replace_all=True)
+        assert third.error is None
+        assert third.occurrences == 1
+        assert self._read_raw(sandbox, path) == b"Y\nY\r\n"
 
     # ==================== ls_info() tests ====================
 
@@ -702,7 +1026,8 @@ class TestLocalSandboxOperations:
         base_dir = "/tmp/test_sandbox_ops/ls_absolute"
         sandbox.execute(f"mkdir -p {base_dir}")
         sandbox.write(f"{base_dir}/file.txt", "content")
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
+        assert result is not None
         assert len(result) == 1
         assert result[0]["path"] == "/tmp/test_sandbox_ops/ls_absolute/file.txt"
 
@@ -714,8 +1039,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file2.txt", "content2")
         sandbox.execute(f"mkdir -p {base_dir}/subdir")
 
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
 
+        assert result is not None
         assert len(result) == 3
         paths = [info["path"] for info in result]
         assert f"{base_dir}/file1.txt" in paths
@@ -733,17 +1059,29 @@ class TestLocalSandboxOperations:
         empty_dir = "/tmp/test_sandbox_ops/empty_dir"
         sandbox.execute(f"mkdir -p {empty_dir}")
 
-        result = sandbox.ls_info(empty_dir)
+        result = sandbox.ls(empty_dir)
 
-        assert result == []
+        assert result.entries == []
 
     def test_ls_info_nonexistent_directory(self, sandbox: LocalSubprocessSandbox) -> None:
-        """Test listing a directory that doesn't exist."""
+        """Ls on a missing path must surface the failure on .error, not return []."""
         nonexistent_dir = "/tmp/test_sandbox_ops/does_not_exist"
 
-        result = sandbox.ls_info(nonexistent_dir)
+        result = sandbox.ls(nonexistent_dir)
 
-        assert result == []
+        assert result.entries is None
+        assert result.error == f"Path '{nonexistent_dir}': path_not_found"
+
+    def test_ls_info_permission_denied(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Ls on an unreadable directory must surface the failure on .error."""
+        base_dir = "/tmp/test_sandbox_ops/ls_locked"
+        sandbox.execute(f"mkdir -p {base_dir} && chmod 000 {base_dir}")
+        try:
+            result = sandbox.ls(base_dir)
+            assert result.entries is None
+            assert result.error == f"Path '{base_dir}': permission_denied"
+        finally:
+            sandbox.execute(f"chmod {stat.S_IRWXU:o} {base_dir}")
 
     def test_ls_info_hidden_files(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test that ls_info includes hidden files (starting with .)."""
@@ -752,8 +1090,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/.hidden", "hidden content")
         sandbox.write(f"{base_dir}/visible.txt", "visible content")
 
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
 
+        assert result is not None
         paths = [info["path"] for info in result]
         assert f"{base_dir}/.hidden" in paths
         assert f"{base_dir}/visible.txt" in paths
@@ -765,8 +1104,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file with spaces.txt", "content")
         sandbox.execute(f"mkdir -p '{base_dir}/dir with spaces'")
 
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
 
+        assert result is not None
         paths = [info["path"] for info in result]
         assert f"{base_dir}/file with spaces.txt" in paths
         assert f"{base_dir}/dir with spaces" in paths
@@ -778,8 +1118,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/测试文件.txt", "content")
         sandbox.write(f"{base_dir}/файл.txt", "content")
 
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
 
+        assert result is not None
         paths = [info["path"] for info in result]
         # Should contain the unicode filenames
         assert len(paths) == 2
@@ -791,8 +1132,9 @@ class TestLocalSandboxOperations:
         # Note: Using $(seq 0 49) instead of {0..49} for better shell compatibility
         sandbox.execute(f"mkdir -p {base_dir} && cd {base_dir} && for i in $(seq 0 49); do echo 'content' > file_$(printf '%03d' $i).txt; done")
 
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
 
+        assert result is not None
         assert len(result) == 50
         paths = [info["path"] for info in result]
         assert f"{base_dir}/file_000.txt" in paths
@@ -805,9 +1147,10 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file.txt", "content")
 
         # List with trailing slash
-        result = sandbox.ls_info(f"{base_dir}/")
+        result = sandbox.ls(f"{base_dir}/").entries
 
         # Should work the same as without trailing slash
+        assert result is not None
         assert len(result) >= 1 or result == []  # Implementation dependent
 
     def test_ls_info_special_characters_in_filenames(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -819,27 +1162,41 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file[2].txt", "content")
         sandbox.write(f"{base_dir}/file-3.txt", "content")
 
-        result = sandbox.ls_info(base_dir)
+        result = sandbox.ls(base_dir).entries
 
+        assert result is not None
         paths = [info["path"] for info in result]
         assert f"{base_dir}/file(1).txt" in paths
         assert f"{base_dir}/file[2].txt" in paths
         assert f"{base_dir}/file-3.txt" in paths
 
     def test_ls_info_path_is_sanitized(self, sandbox: LocalSubprocessSandbox) -> None:
-        """Test that ls_info base64-encodes paths to prevent injection."""
+        """Test that ls base64-encodes paths to prevent injection.
+
+        The malicious path is treated as a literal (non-existent) path on the
+        sandbox side, which must surface as a structured error rather than
+        executing any injected code.
+        """
         malicious_path = "'; import os; os.system('echo INJECTED'); #"
-        result = sandbox.ls_info(malicious_path)
-        assert result == []
+        result = sandbox.ls(malicious_path)
+        assert result.entries is None
+        assert result.error is not None
+        assert "path_not_found" in result.error
 
     def test_read_path_is_sanitized(self, sandbox: LocalSubprocessSandbox) -> None:
-        """Test that read base64-encodes paths to prevent injection."""
+        """Test that read does not execute injected code in the path.
+
+        The path is base64-encoded before interpolation into the
+        server-side script run via `execute()`, preventing shell
+        injection.  We verify that the operation returns an error and
+        that the malicious command did not run.
+        """
         malicious_path = "'; import os; os.system('echo INJECTED'); #"
         result = sandbox.read(malicious_path)
-        assert "Error: File" in result
-        assert "INJECTED" in result
+        assert result.error is not None
+        assert result.file_data is None
 
-    # ==================== grep_raw() tests ====================
+    # ==================== grep() tests ====================
 
     def test_grep_basic_search(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test basic grep search for a literal pattern (not regex)."""
@@ -848,9 +1205,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file1.txt", "Hello world\nGoodbye world")
         sandbox.write(f"{base_dir}/file2.txt", "Hello there\nGoodbye friend")
 
-        result = sandbox.grep_raw("Hello", path=base_dir)
+        result = sandbox.grep("Hello", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 2
         # Check that both files matched
         paths = [match["path"] for match in result]
@@ -869,9 +1226,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/test.py", "pattern")
         sandbox.write(f"{base_dir}/test.md", "pattern")
 
-        result = sandbox.grep_raw("pattern", path=base_dir, glob="*.py")
+        result = sandbox.grep("pattern", path=base_dir, glob="*.py").matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 1
         assert "test.py" in result[0]["path"]
 
@@ -881,9 +1238,9 @@ class TestLocalSandboxOperations:
         sandbox.execute(f"mkdir -p {base_dir}")
         sandbox.write(f"{base_dir}/file.txt", "Hello world")
 
-        result = sandbox.grep_raw("nonexistent", path=base_dir)
+        result = sandbox.grep("nonexistent", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 0
 
     def test_grep_multiple_matches_per_file(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -893,9 +1250,9 @@ class TestLocalSandboxOperations:
         content = "apple\nbanana\napple\norange\napple"
         sandbox.write(f"{base_dir}/fruits.txt", content)
 
-        result = sandbox.grep_raw("apple", path=base_dir)
+        result = sandbox.grep("apple", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 3
         # Check line numbers
         line_numbers = [match["line"] for match in result]
@@ -908,9 +1265,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/numbers.txt", "test123\ntest456\nabcdef")
 
         # Pattern is treated as literal string, not regex
-        result = sandbox.grep_raw("test123", path=base_dir)
+        result = sandbox.grep("test123", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 1
         assert "test123" in result[0]["text"]
 
@@ -920,9 +1277,9 @@ class TestLocalSandboxOperations:
         sandbox.execute(f"mkdir -p {base_dir}")
         sandbox.write(f"{base_dir}/unicode.txt", "Hello 世界\nПривет мир\n测试 pattern")
 
-        result = sandbox.grep_raw("世界", path=base_dir)
+        result = sandbox.grep("世界", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 1
         assert "世界" in result[0]["text"]
 
@@ -932,9 +1289,9 @@ class TestLocalSandboxOperations:
         sandbox.execute(f"mkdir -p {base_dir}")
         sandbox.write(f"{base_dir}/case.txt", "Hello\nhello\nHELLO")
 
-        result = sandbox.grep_raw("Hello", path=base_dir)
+        result = sandbox.grep("Hello", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         # Should only match "Hello", not "hello" or "HELLO"
         assert len(result) == 1
         assert "Hello" in result[0]["text"]
@@ -946,14 +1303,14 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/special.txt", "Price: $100\nPath: /usr/bin\nPattern: [a-z]*")
 
         # Test with dollar sign (treated as literal)
-        result = sandbox.grep_raw("$100", path=base_dir)
-        assert isinstance(result, list)
+        result = sandbox.grep("$100", path=base_dir).matches
+        assert result is not None
         assert len(result) == 1
         assert "$100" in result[0]["text"]
 
         # Test with brackets (treated as literal)
-        result = sandbox.grep_raw("[a-z]*", path=base_dir)
-        assert isinstance(result, list)
+        result = sandbox.grep("[a-z]*", path=base_dir).matches
+        assert result is not None
         assert len(result) == 1
         assert "[a-z]*" in result[0]["text"]
 
@@ -962,9 +1319,9 @@ class TestLocalSandboxOperations:
         base_dir = "/tmp/test_sandbox_ops/grep_empty_dir"
         sandbox.execute(f"mkdir -p {base_dir}")
 
-        result = sandbox.grep_raw("anything", path=base_dir)
+        result = sandbox.grep("anything", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 0
 
     def test_grep_across_nested_directories(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -975,9 +1332,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/sub1/level1.txt", "target here")
         sandbox.write(f"{base_dir}/sub1/sub2/level2.txt", "target here")
 
-        result = sandbox.grep_raw("target", path=base_dir)
+        result = sandbox.grep("target", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 3
         # Should find matches in all nested levels
 
@@ -987,7 +1344,7 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/a/b/target.py", "needle")
         sandbox.write(f"{base_dir}/a/ignore.txt", "needle")
 
-        result = sandbox.grep_raw("needle", path=base_dir, glob="*.py")
+        result = sandbox.grep("needle", path=base_dir, glob="*.py").matches
 
         assert result == [{"path": f"{base_dir}/a/b/target.py", "line": 1, "text": "needle"}]
 
@@ -998,13 +1355,13 @@ class TestLocalSandboxOperations:
         content = "\n".join([f"Line {i}" for i in range(1, 101)])
         sandbox.write(f"{base_dir}/long.txt", content)
 
-        result = sandbox.grep_raw("Line 50", path=base_dir)
+        result = sandbox.grep("Line 50", path=base_dir).matches
 
-        assert isinstance(result, list)
+        assert result is not None
         assert len(result) == 1
         assert result[0]["line"] == 50
 
-    # ==================== glob_info() tests ====================
+    # ==================== glob() tests ====================
 
     def test_glob_basic_pattern(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test glob with basic wildcard pattern."""
@@ -1014,12 +1371,13 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file2.txt", "content")
         sandbox.write(f"{base_dir}/file3.py", "content")
 
-        result = sandbox.glob_info("*.txt", path=base_dir)
+        result = sandbox.glob("*.txt", path=base_dir).matches
 
+        assert result is not None
         assert len(result) == 2
         paths = [info["path"] for info in result]
-        assert "file1.txt" in paths
-        assert "file2.txt" in paths
+        assert f"{base_dir}/file1.txt" in paths
+        assert f"{base_dir}/file2.txt" in paths
         assert not any(".py" in p for p in paths)
 
     def test_glob_recursive_pattern(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -1030,8 +1388,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/subdir1/nested1.txt", "content")
         sandbox.write(f"{base_dir}/subdir2/nested2.txt", "content")
 
-        result = sandbox.glob_info("**/*.txt", path=base_dir)
+        result = sandbox.glob("**/*.txt", path=base_dir).matches
 
+        assert result is not None
         assert len(result) >= 2  # At least the nested files
         paths = [info["path"] for info in result]
         assert any("nested1.txt" in p for p in paths)
@@ -1043,24 +1402,24 @@ class TestLocalSandboxOperations:
         sandbox.execute(f"mkdir -p {base_dir}")
         sandbox.write(f"{base_dir}/file.txt", "content")
 
-        result = sandbox.glob_info("*.py", path=base_dir)
+        result = sandbox.glob("*.py", path=base_dir).matches
 
         assert result == []
 
     def test_glob_with_directories(self, sandbox: LocalSubprocessSandbox) -> None:
-        """Test that glob includes directories in results."""
+        """Glob filters out directories and only returns regular files."""
         base_dir = "/tmp/test_sandbox_ops/glob_dirs"
         sandbox.execute(f"mkdir -p {base_dir}/dir1 {base_dir}/dir2")
         sandbox.write(f"{base_dir}/file.txt", "content")
 
-        result = sandbox.glob_info("*", path=base_dir)
+        result = sandbox.glob("*", path=base_dir).matches
 
-        assert len(result) == 3
-        # Check is_dir flags
-        dir_count = sum(1 for info in result if info["is_dir"])
+        assert result is not None
+        assert len(result) == 1
+        # All results must be regular files
         file_count = sum(1 for info in result if not info["is_dir"])
-        assert dir_count == 2
         assert file_count == 1
+        assert result[0]["path"] == f"{base_dir}/file.txt"
 
     def test_glob_specific_extension(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test glob with specific file extension pattern."""
@@ -1070,8 +1429,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/test.txt", "content")
         sandbox.write(f"{base_dir}/test.md", "content")
 
-        result = sandbox.glob_info("*.py", path=base_dir)
+        result = sandbox.glob("*.py", path=base_dir).matches
 
+        assert result is not None
         assert len(result) == 1
         assert "test.py" in result[0]["path"]
 
@@ -1083,11 +1443,12 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/.hidden2", "content")
         sandbox.write(f"{base_dir}/visible.txt", "content")
 
-        result = sandbox.glob_info(".*", path=base_dir)
+        result = sandbox.glob(".*", path=base_dir).matches
 
+        assert result is not None
         # Should only match hidden files
         paths = [info["path"] for info in result]
-        assert ".hidden1" in paths or ".hidden2" in paths
+        assert f"{base_dir}/.hidden1" in paths or f"{base_dir}/.hidden2" in paths
         # Should not match visible.txt
         assert not any("visible" in p for p in paths)
 
@@ -1100,14 +1461,15 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file3.txt", "content")
         sandbox.write(f"{base_dir}/fileA.txt", "content")
 
-        result = sandbox.glob_info("file[1-2].txt", path=base_dir)
+        result = sandbox.glob("file[1-2].txt", path=base_dir).matches
 
+        assert result is not None
         assert len(result) == 2
         paths = [info["path"] for info in result]
-        assert "file1.txt" in paths
-        assert "file2.txt" in paths
-        assert "file3.txt" not in paths
-        assert "fileA.txt" not in paths
+        assert f"{base_dir}/file1.txt" in paths
+        assert f"{base_dir}/file2.txt" in paths
+        assert f"{base_dir}/file3.txt" not in paths
+        assert f"{base_dir}/fileA.txt" not in paths
 
     def test_glob_with_question_mark(self, sandbox: LocalSubprocessSandbox) -> None:
         """Test glob with single character wildcard (?)."""
@@ -1117,8 +1479,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file2.txt", "content")
         sandbox.write(f"{base_dir}/file10.txt", "content")
 
-        result = sandbox.glob_info("file?.txt", path=base_dir)
+        result = sandbox.glob("file?.txt", path=base_dir).matches
 
+        assert result is not None
         # Should match file1.txt and file2.txt, but not file10.txt
         assert len(result) == 2
         paths = [info["path"] for info in result]
@@ -1134,10 +1497,12 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file.js", "content")
 
         # Using separate patterns (implementation may support brace expansion)
-        result_txt = sandbox.glob_info("*.txt", path=base_dir)
-        result_py = sandbox.glob_info("*.py", path=base_dir)
+        result_txt = sandbox.glob("*.txt", path=base_dir).matches
+        result_py = sandbox.glob("*.py", path=base_dir).matches
 
+        assert result_txt is not None
         assert len(result_txt) == 1
+        assert result_py is not None
         assert len(result_py) == 1
 
     def test_glob_deeply_nested_pattern(self, sandbox: LocalSubprocessSandbox) -> None:
@@ -1147,8 +1512,9 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/a/b/c/d/deep.txt", "content")
         sandbox.write(f"{base_dir}/a/b/other.txt", "content")
 
-        result = sandbox.glob_info("**/deep.txt", path=base_dir)
+        result = sandbox.glob("**/deep.txt", path=base_dir).matches
 
+        assert result is not None
         assert len(result) >= 1
         # Should find the deeply nested file
 
@@ -1159,10 +1525,32 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/file.txt", "content")
 
         # Call with explicit path to match expected signature
-        result = sandbox.glob_info("*.txt", path=base_dir)
+        result = sandbox.glob("*.txt", path=base_dir)
 
         # Should work with explicit path
-        assert isinstance(result, list)
+        assert result.matches is not None
+
+    def test_glob_path_not_found(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Glob on a missing search path must surface path_not_found, not crash."""
+        missing = "/tmp/test_sandbox_ops/glob_missing_root"
+
+        result = sandbox.glob("*.py", path=missing)
+
+        assert result.matches is None
+        assert result.error is not None
+        assert "path_not_found" in result.error
+
+    def test_glob_permission_denied(self, sandbox: LocalSubprocessSandbox) -> None:
+        """Glob on an unreadable search path must surface permission_denied."""
+        locked_dir = "/tmp/test_sandbox_ops/glob_locked"
+        sandbox.execute(f"mkdir -p {locked_dir} && chmod 000 {locked_dir}")
+        try:
+            result = sandbox.glob("*.py", path=locked_dir)
+            assert result.matches is None
+            assert result.error is not None
+            assert "permission_denied" in result.error
+        finally:
+            sandbox.execute(f"chmod {stat.S_IRWXU:o} {locked_dir}")
 
     # ==================== Integration tests ====================
 
@@ -1175,15 +1563,18 @@ class TestLocalSandboxOperations:
         assert write_result.error is None
 
         # Read it back
-        content = sandbox.read(test_path)
-        assert "Original content" in content
+        read_result = sandbox.read(test_path)
+        assert read_result.error is None
+        assert "Original content" in read_result.file_data["content"]
 
         # Edit it
         edit_result = sandbox.edit(test_path, "Original", "Modified")
         assert edit_result.error is None
 
         # Read again to verify
-        updated_content = sandbox.read(test_path)
+        read_result2 = sandbox.read(test_path)
+        assert read_result2.error is None
+        updated_content = read_result2.file_data["content"]
         assert "Modified content" in updated_content
         assert "Original" not in updated_content
 
@@ -1198,16 +1589,179 @@ class TestLocalSandboxOperations:
         sandbox.write(f"{base_dir}/subdir2/file3.txt", "file 3")
 
         # List root directory
-        ls_result = sandbox.ls_info(base_dir)
+        ls_result = sandbox.ls(base_dir).entries
+        assert ls_result is not None
         paths = [info["path"] for info in ls_result]
         assert f"{base_dir}/root.txt" in paths
         assert f"{base_dir}/subdir1" in paths
         assert f"{base_dir}/subdir2" in paths
 
         # Glob for txt files
-        glob_result = sandbox.glob_info("**/*.txt", path=base_dir)
+        glob_result = sandbox.glob("**/*.txt", path=base_dir).matches
+        assert glob_result is not None
         assert len(glob_result) == 3
 
         # Grep for a pattern
-        grep_result = sandbox.grep_raw("file", path=base_dir)
+        grep_result = sandbox.grep("file", path=base_dir).matches
+        assert grep_result is not None
         assert len(grep_result) >= 3  # At least 3 matches
+
+
+# 5000 of these lines (~250 KB) clear the default eviction budget (~80 KB).
+_BIG_OUTPUT_CMD = 'for i in $(seq 1 5000); do echo "line $i: padding text to make the output long enough to offload"; done'
+
+
+class TestExecuteCaptureOffload:
+    """End-to-end capture-at-source offload via the execute tool on a real shell.
+
+    Drives the `execute` and `read_file` tools through a `CompositeBackend` whose
+    default is a `LocalSubprocessSandbox` and whose `artifacts_root` lives under
+    the translated virtual root, so the wrapper's capture file lands in the test
+    directory rather than the host filesystem root.
+    """
+
+    @pytest.fixture(scope="class")
+    def sandbox(self) -> Iterator[LocalSubprocessSandbox]:
+        return LocalSubprocessSandbox()
+
+    @pytest.fixture(autouse=True)
+    def setup_test_dir(self, sandbox: LocalSubprocessSandbox, tmp_path: Path) -> None:
+        sandbox.set_real_root(str(tmp_path / "sandbox_ops"))
+        sandbox.execute("rm -rf /tmp/test_sandbox_ops && mkdir -p /tmp/test_sandbox_ops")
+
+    @pytest.fixture
+    def tools(self, sandbox: LocalSubprocessSandbox) -> tuple:
+        backend = CompositeBackend(default=sandbox, routes={}, artifacts_root=VIRTUAL_SANDBOX_ROOT)
+        middleware = FilesystemMiddleware(backend=backend)
+        execute_tool = next(t for t in middleware.tools if t.name == "execute")
+        read_tool = next(t for t in middleware.tools if t.name == "read_file")
+        return execute_tool, read_tool
+
+    @staticmethod
+    def _runtime(tool_call_id: str) -> ToolRuntime:
+        return ToolRuntime(
+            state={},
+            context=None,
+            tool_call_id=tool_call_id,
+            store=None,
+            stream_writer=lambda _: None,
+            config={},
+        )
+
+    @pytest.fixture(params=["sync", "async"])
+    def invoke(self, request: pytest.FixtureRequest) -> Callable[[BaseTool, dict], Awaitable[ToolMessage]]:
+        """Drive a tool through either `invoke` or `ainvoke`.
+
+        The execute tool forks on sync/async well before the backend does:
+        `sync_execute` calls `execute_with_offload` while `async_execute` calls
+        `aexecute_with_offload`, so each branch builds its own `ToolMessage` and
+        neither covers the other. Running every case both ways closes that gap
+        for free -- `BaseSandbox.aexecute` delegates to `execute` in a thread,
+        so the async path needs no extra backend support.
+        """
+        if request.param == "async":
+            return lambda tool, payload: tool.ainvoke(payload)
+
+        async def invoke_sync(tool: BaseTool, payload: dict) -> ToolMessage:
+            return tool.invoke(payload)
+
+        return invoke_sync
+
+    @staticmethod
+    def _capture_path(tool_call_id: str) -> str:
+        return f"{VIRTUAL_SANDBOX_ROOT}/large_tool_results/{tool_call_id}"
+
+    async def test_small_output_returned_inline_and_leaves_no_file(self, tools: tuple, sandbox: LocalSubprocessSandbox, invoke: Callable) -> None:
+        execute_tool, _ = tools
+        result = await invoke(execute_tool, {"command": "echo hello", "runtime": self._runtime("c_small")})
+
+        assert "hello" in result.content
+        assert "exit code 0" in result.content
+        # Small results are not offloaded -- no pointer, and the capture file is removed.
+        assert "large_tool_results" not in result.content
+        listing = sandbox.execute(f"ls {VIRTUAL_SANDBOX_ROOT}/large_tool_results/ 2>/dev/null | wc -l")
+        assert listing.output.strip() == "0"
+
+    async def test_large_output_offloads_and_full_content_roundtrips(self, tools: tuple, invoke: Callable) -> None:
+        execute_tool, read_tool = tools
+        rt = self._runtime("c_large")
+        result = await invoke(execute_tool, {"command": _BIG_OUTPUT_CMD, "runtime": rt})
+
+        capture_path = self._capture_path("c_large")
+        # Preview + pointer, not the full output inline.
+        assert capture_path in result.content
+        assert "read_file" in result.content
+        assert "line 1:" in result.content  # head shown
+        assert "line 5000:" in result.content  # tail shown
+        assert "lines truncated" in result.content
+        # A middle line is absent from the preview...
+        assert "line 2500:" not in result.content
+
+        # ...but recoverable in full via read_file on the offload path: a middle
+        # slice the preview never showed is present on disk.
+        read = read_tool.invoke({"file_path": capture_path, "offset": 2499, "limit": 3, "runtime": rt})
+        assert "line 2500:" in read.content
+
+    async def test_nonzero_exit_code_preserved(self, tools: tuple, invoke: Callable) -> None:
+        execute_tool, _ = tools
+        result = await invoke(execute_tool, {"command": "echo oops; exit 3", "runtime": self._runtime("c_ec")})
+
+        assert "oops" in result.content
+        assert "exit code 3" in result.content
+        assert result.artifact == {"exit_code": 3}
+
+    async def test_offloaded_result_carries_exit_code_artifact(self, tools: tuple, invoke: Callable) -> None:
+        # When the output is offloaded, `_interpret_capture_output` replaces the
+        # plain `[Command ... exit code N]` formatting with a `read_file` pointer,
+        # so the artifact is the only structured channel for the exit code.
+        execute_tool, _ = tools
+        result = await invoke(execute_tool, {"command": f"{_BIG_OUTPUT_CMD}; exit 3", "runtime": self._runtime("c_off_ec")})
+
+        assert self._capture_path("c_off_ec") in result.content  # actually offloaded
+        assert result.artifact == {"exit_code": 3}
+
+    async def test_runaway_output_is_capped_and_flagged(
+        self,
+        tools: tuple,
+        sandbox: LocalSubprocessSandbox,
+        monkeypatch: pytest.MonkeyPatch,
+        invoke: Callable,
+    ) -> None:
+        # Cap must exceed the eviction budget so a capped result still offloads
+        # (rather than fitting inline). Default budget is ~80 KB.
+        cap = 100_000
+        monkeypatch.setattr("deepagents.backends.sandbox._EXECUTE_CAPTURE_MAX_BYTES", cap)
+
+        execute_tool, _ = tools
+        rt = self._runtime("c_cap")
+        # ~250 KB of output over the cap, but the command exits 0. The cap drains
+        # the excess instead of SIGPIPE-killing the producer, so the command's real
+        # exit code survives -- a regression guard: closing the pipe early would
+        # report this successful command as failed.
+        result = await invoke(execute_tool, {"command": f"{_BIG_OUTPUT_CMD}; exit 0", "runtime": rt})
+
+        assert "exceeded the capture size limit" in result.content
+        assert "succeeded with exit code 0" in result.content
+        assert result.artifact == {"exit_code": 0}
+        # The on-disk capture file is bounded at the cap regardless of total output.
+        size = sandbox.execute(f"wc -c < {self._capture_path('c_cap')}").output.strip()
+        assert size == str(cap)
+
+    def test_enable_capture_offload_flag_controls_offload(self, sandbox: LocalSubprocessSandbox) -> None:
+        budget = 100  # small, so _BIG_OUTPUT_CMD would offload when capture is enabled
+
+        # Disabled -> command runs unwrapped: full output inline, not offloaded, no file.
+        sandbox.enable_capture_offload = False
+        off_path = self._capture_path("flag_off")
+        offload = sandbox.execute_with_offload(_BIG_OUTPUT_CMD, off_path, max_inline_bytes=budget)
+        assert offload.offloaded is False
+        assert "line 5000:" in offload.response.output  # full output returned, not a preview
+        assert "line 2500:" in offload.response.output
+        assert sandbox.execute(f"test -e {off_path} && echo Y || echo N").output.strip() == "N"
+
+        # Enabled -> offloaded to a file; only a head/tail preview is returned.
+        sandbox.enable_capture_offload = True
+        on_path = self._capture_path("flag_on")
+        offload = sandbox.execute_with_offload(_BIG_OUTPUT_CMD, on_path, max_inline_bytes=budget)
+        assert offload.offloaded is True
+        assert "line 2500:" not in offload.response.output  # middle omitted -> it's a preview

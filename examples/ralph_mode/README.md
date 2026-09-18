@@ -49,7 +49,7 @@ python ralph_mode.py "Create a CLI tool" --model claude-sonnet-4-6
 # With a specific working directory
 python ralph_mode.py "Build a web app" --work-dir ./my-project
 
-# Run in a remote sandbox (Modal, Daytona, or Runloop)
+# Run in a remote sandbox (AgentCore, Modal, Daytona, or Runloop)
 python ralph_mode.py "Build an app" --sandbox modal
 python ralph_mode.py "Build an app" --sandbox daytona --sandbox-setup ./setup.sh
 
@@ -77,7 +77,7 @@ for provider setup (API keys, etc.) and the
 [sandboxes concept guide](https://docs.langchain.com/oss/python/deepagents/sandboxes)
 for architecture details.
 
-Supported providers: **Modal**, **Daytona**, **Runloop**.
+Supported providers: **AgentCore**, **Modal**, **Daytona**, **Runloop**.
 
 ## How It Works
 
@@ -90,3 +90,8 @@ Supported providers: **Modal**, **Daytona**, **Runloop**.
 
 - Original Ralph concept by [Geoff Huntley](https://ghuntley.com)
 - [Brief History of Ralph](https://www.humanlayer.dev/blog/brief-history-of-ralph) by HumanLayer
+
+## Resources
+
+- [LangChain Academy](https://academy.langchain.com/) — Comprehensive, free courses on LangChain libraries and products, made by the LangChain team.
+- [Code of Conduct](https://github.com/langchain-ai/langchain/?tab=coc-ov-file) — community guidelines and standards
